@@ -30,32 +30,37 @@ __device__ __forceinline__ float u2f(uint32_t q) { return __uint_as_float(0x4B00
 
 // Block = WARPS warps that all work on the same R rows and split the K chunks between them (split-K inside the
 // block, reduced through shared memory). R rows share every x load; WARPS trades rows-per-block for parallelism.
-template <int BITS, int R, int WARPS, int MODE>
+template <int BITS, int R, int WARPS, int MODE, int NT = 1>
 __global__ void __launch_bounds__(WARPS * 32) gemv_q_kernel(QMat W, const float* __restrict__ x,
                                                             const float* __restrict__ xsum32, float* __restrict__ y,
-                                                            const float* __restrict__ residual) {
-    __shared__ float red[WARPS][R];
+                                                            const float* __restrict__ residual,
+                                                            const float* __restrict__ x1 = nullptr,
+                                                            const float* __restrict__ xsum1 = nullptr,
+                                                            float* __restrict__ y1 = nullptr) {
+    __shared__ float red[NT][WARPS][R];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = blockIdx.x * R;
     const int C = W.K >> 5;
     constexpr int GS = 1 + (MODE & 1);  // log2(group/32)
     const int G = W.K >> (5 + GS);
-    float acc[R];
+    float acc[NT][R] = {};
     float rsc[R];  // meta8 per-row scale factor, hoisted out of the chunk loop (unused for MODE 0/1)
 #pragma unroll
     for (int r = 0; r < R; ++r) rsc[r] = row_rsc<MODE>(W, min(row0 + r, W.N - 1));
-#pragma unroll
-    for (int r = 0; r < R; ++r) acc[r] = 0.f;
 
     for (int c = warp * 32 + lane; c < C; c += WARPS * 32) {
-        float xv[32];
-        const float4* xp = reinterpret_cast<const float4*>(x + c * 32);
+        float xv[NT][32], xs[NT];
 #pragma unroll
-        for (int v = 0; v < 8; ++v) {
-            float4 t = __ldg(xp + v);
-            xv[4 * v] = t.x; xv[4 * v + 1] = t.y; xv[4 * v + 2] = t.z; xv[4 * v + 3] = t.w;
+        for (int token = 0; token < NT; ++token) {
+            const float4* xp = reinterpret_cast<const float4*>((token == 0 ? x : x1) + c * 32);
+#pragma unroll
+            for (int v = 0; v < 8; ++v) {
+                float4 t = __ldg(xp + v);
+                xv[token][4 * v] = t.x; xv[token][4 * v + 1] = t.y;
+                xv[token][4 * v + 2] = t.z; xv[token][4 * v + 3] = t.w;
+            }
+            xs[token] = __ldg((token == 0 ? xsum32 : xsum1) + c);
         }
-        const float xs = __ldg(xsum32 + c);
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const int row = row0 + r;
@@ -64,26 +69,44 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_q_kernel(QMat W, const float*
                 const uint32_t* wp = W.q + ((size_t)row * C + c) * BITS;
 #pragma unroll
                 for (int b = 0; b < BITS; ++b) w[b] = __ldg(wp + b);
-                float d = 0.f;
+                float d[NT] = {};
 #pragma unroll
-                for (int i = 0; i < 32; ++i) d = fmaf(u2f(qval<BITS>(w, i)), xv[i], d);
+                for (int i = 0; i < 32; ++i) {
+                    const float quant = u2f(qval<BITS>(w, i));
+#pragma unroll
+                    for (int token = 0; token < NT; ++token) {
+                        d[token] = fmaf(quant, xv[token][i], d[token]);
+                    }
+                }
                 float2 sm = load_sm_t<MODE>(W, row, G, c >> GS, rsc[r]);
-                acc[r] = fmaf(sm.x, d, fmaf(sm.y, xs, acc[r]));
+#pragma unroll
+                for (int token = 0; token < NT; ++token) {
+                    acc[token][r] = fmaf(sm.x, d[token], fmaf(sm.y, xs[token], acc[token][r]));
+                }
             }
         }
     }
 #pragma unroll
-    for (int r = 0; r < R; ++r) {
-        float v = warp_sum(acc[r]);
-        if (lane == 0) red[warp][r] = v;
+    for (int token = 0; token < NT; ++token) {
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float v = warp_sum(acc[token][r]);
+            if (lane == 0) red[token][warp][r] = v;
+        }
     }
     __syncthreads();
     if (threadIdx.x < R) {
         const int r = threadIdx.x, row = row0 + r;
-        float v = 0.f;
+        if (row < W.N) {
 #pragma unroll
-        for (int w = 0; w < WARPS; ++w) v += red[w][r];
-        if (row < W.N) y[row] = v + (residual ? residual[row] : 0.f);
+            for (int token = 0; token < NT; ++token) {
+                float v = 0.f;
+#pragma unroll
+                for (int w = 0; w < WARPS; ++w) v += red[token][w][r];
+                if (token == 0) y[row] = v + (residual ? residual[row] : 0.f);
+                else y1[row] = v + 0.f;
+            }
+        }
     }
 }
 
@@ -132,6 +155,21 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
         case 8: launch_bits<8>(W, x, xsum32, y, residual, cfg, s); break;
         default: std::fprintf(stderr, "gemv_q: unsupported bits %d\n", W.bits); std::abort();
     }
+}
+
+void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
+                 const float* x1, const float* sum1, float* y1, cudaStream_t stream) {
+    const auto cfg = gemv_default_cfg(w);
+    if (w.bits == 4 && w.K <= 2048 && qmode(w) == 0 && cfg.rows == 4 && cfg.warps == 4) {
+        // With at most 64 chunks, the last two warps of the single-vector
+        // kernel add zero. Keep the same reduction order for the used warps.
+        constexpr int rows = 4, warps = 2;
+        gemv_q_kernel<4, rows, warps, 0, 2><<<(w.N + rows - 1) / rows, warps * 32, 0, stream>>>(
+            w, x0, sum0, y0, nullptr, x1, sum1, y1);
+        return;
+    }
+    gemv_q(w, x0, sum0, y0, nullptr, stream, cfg);
+    gemv_q(w, x1, sum1, y1, nullptr, stream, cfg);
 }
 
 __global__ void xsum32_kernel(const float* __restrict__ x, float* __restrict__ out, int C) {

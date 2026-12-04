@@ -222,27 +222,33 @@ public:
         out.reserve(count);
         int token = first;
         for (int i = 0; i < count; ++i) {
-            const int proposal = forward(token, pos + i, true, true);
-            const int verified = argmax();
-            if (proposal >= 0) {
+            const bool proposed = forward(token, pos + i, true, true);
+            int verified;
+            if (proposed) {
+                const auto stream = stream_.value;
+                int winners[2];
+                cuda::argmax(sequence().logits, cfg_.vocab, arg_, stream);
+                cuda::argmax(mtp_logits_, cfg_.vocab, arg_ + 1, stream);
+                check(cudaMemcpyAsync(winners, arg_, sizeof(winners), cudaMemcpyDeviceToHost, stream));
+                sync();
+                verified = winners[0];
                 ++mtp_stats_.cycles;
                 ++mtp_stats_.drafted;
-                if (proposal == verified) ++mtp_stats_.accepted;
+                if (winners[1] == verified) ++mtp_stats_.accepted;
             } else {
+                verified = argmax();
                 ++mtp_stats_.plain_steps;
             }
-            token = proposal == verified ? proposal : verified;
+            token = verified;
             out.push_back(token);
         }
     }
 
     void mtp_stats(MtpStats& out) const override { out = mtp_stats_; }
 
-    int argmax() override { return best(sequence().logits); }
-
-    int best(const float* logits) {
+    int argmax() override {
         int result = 0;
-        cuda::argmax(logits, cfg_.vocab, arg_, stream_.value);
+        cuda::argmax(sequence().logits, cfg_.vocab, arg_, stream_.value);
         check(cudaMemcpyAsync(&result, arg_, sizeof(int), cudaMemcpyDeviceToHost, stream_.value));
         sync();
         return result;
@@ -301,6 +307,7 @@ private:
     Qwen4SparseConfig sparse_{}, mtp_sparse_{};
     MtpStats mtp_stats_{};
     float *mtp_embedding_ = nullptr, *mtp_logits_ = nullptr;
+    float *mtp_head_input_ = nullptr, *mtp_head_sums_ = nullptr;
     Qwen4GatedResidualScratch mix_tmp_{};
     Qwen4MoeScratch moe_tmp_{};
     Qwen4LinearAttentionScratch linear_tmp_{};
@@ -308,8 +315,7 @@ private:
     Qwen4PleScratch ple_tmp_{};
     float *residual_ = nullptr, *mixed_ = nullptr, *branch_ = nullptr, *injection_ = nullptr;
     int *token_ = nullptr, *arg_ = nullptr;
-    std::vector<float> router_logits_, qsa_scores_, host_hidden_, host_logits_, host_prefill_logits_;
-    std::vector<int> qsa_order_, qsa_ids_;
+    std::vector<float> router_logits_, host_hidden_, host_logits_, host_prefill_logits_;
     std::vector<Qwen4ExpertRoute> routes_;
 
     Sequence& sequence() { return sequences_[active_]; }
@@ -495,7 +501,7 @@ private:
         branch_ = ff(h);
         injection_ = ff(q.streams);
         token_ = state_.alloc<int>(1);
-        arg_ = state_.alloc<int>(1);
+        arg_ = state_.alloc<int>(opt_.mtp ? 2 : 1);
         mix_tmp_ = {ff(f), ff(q.mix_rank), ff(f), ff(std::max(f, q.mix_rank) / 32)};
         moe_tmp_ = {ff(q.experts + 1), ff(2 * expert_width), ff(expert_width), ff(h),
                     ff(h / 32), ff(expert_width / 32)};
@@ -504,18 +510,23 @@ private:
         linear_tmp_ = {ff(linear_width()), ff(linear_width()), ff(v), ff(c.lin_v_heads),
                        ff(c.lin_v_heads), ff(v), ff(std::max(h, v) / 32)};
         sparse_tmp_ = {ff(2 * a), ff(k), ff(k), ff((q.index_heads + 1) * q.index_dim),
-                       ff(a), ff(q.index_heads * q.index_dim), ff(groups), state_.alloc<int>(selected),
+                       ff(a), ff(q.index_heads * q.index_dim), state_.alloc<int>(selected),
                        ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
         if (opt_.max_ctx >= 32768) {
             sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(selected) * k);
             sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(selected) * k);
         }
-        qsa_scores_.resize(groups);
-        qsa_order_.resize(groups);
-        qsa_ids_.resize(selected);
+        if (groups > q.index_budget / q.index_group) {
+            sparse_tmp_.group_ranks = state_.alloc<uint64_t>(groups);
+            sparse_tmp_.sorted_group_ranks = state_.alloc<uint64_t>(groups);
+            sparse_tmp_.sort_workspace_bytes = qwen4_sparse_sort_workspace_size(groups);
+            sparse_tmp_.sort_workspace = state_.alloc<unsigned char>(sparse_tmp_.sort_workspace_bytes);
+        }
         if (opt_.mtp) {
             mtp_embedding_ = ff(h);
             mtp_logits_ = ff(c.vocab);
+            mtp_head_input_ = ff(h);
+            mtp_head_sums_ = ff(h / 32);
         }
 
         if (ngrams_) {
@@ -571,8 +582,8 @@ private:
         sync();
     }
 
-    int draft(Sequence& seq, int pos, bool propose) {
-        if (!opt_.mtp || pos == 0) return -1;
+    bool draft(Sequence& seq, int pos, bool propose) {
+        if (!opt_.mtp || pos == 0) return false;
         const int h = cfg_.hidden, streams = cfg_.qwen4.streams;
         const float eps = cfg_.eps;
         const auto stream = stream_.value;
@@ -591,19 +602,18 @@ private:
         qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
         // Position zero of the draft sequence pairs main hidden[0] with token[1].
         qwen4_sparse_attention(mtp_sparse_, layer.qsa, seq.mtp_cache, sparse_tmp_, mixed_, branch_, pos - 1,
-                               qsa_scores_, qsa_order_, qsa_ids_, stream, !propose, 1);
-        if (!propose) return -1;
+                               stream, !propose, 1);
+        if (!propose) return false;
         qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
         qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
         qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, cfg_.qwen4.normalize_topk, stream);
         qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
-        qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mixed_, nullptr, streams, h, eps, stream);
-        xsum32(mixed_, mix_tmp_.sums, h, stream);
-        gemv_q(lm_head_, mixed_, mix_tmp_.sums, mtp_logits_, nullptr, stream);
-        return best(mtp_logits_);
+        qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mtp_head_input_, nullptr, streams, h, eps, stream);
+        xsum32(mtp_head_input_, mtp_head_sums_, h, stream);
+        return true;
     }
 
-    int forward(int token, int pos, bool need_logits, bool propose = false) {
+    bool forward(int token, int pos, bool need_logits, bool propose = false) {
         auto& seq = sequence();
         if (pos != seq.position || pos < 0 || pos >= opt_.max_ctx || token < 0 || token >= cfg_.vocab) {
             throw std::out_of_range("Qwen4 token or non-contiguous position");
@@ -614,7 +624,7 @@ private:
         const int h = c.hidden;
         host_hidden_.clear();
         check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
-        const int proposal = draft(seq, pos, propose);
+        const bool proposed = draft(seq, pos, propose);
         embed(embeddings_, token_, residual_, stream);
         for (int i = 1; i < q.streams; ++i) {
             check(cudaMemcpyAsync(residual_ + i * h, residual_, h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -630,8 +640,7 @@ private:
             }
             qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, q.streams, h, c.eps, stream);
             if (layer.sparse) {
-                qwen4_sparse_attention(sparse_, layer.qsa, cache.qsa, sparse_tmp_, mixed_, branch_, pos,
-                                       qsa_scores_, qsa_order_, qsa_ids_, stream);
+                qwen4_sparse_attention(sparse_, layer.qsa, cache.qsa, sparse_tmp_, mixed_, branch_, pos, stream);
             } else {
                 qwen4_linear_attention(layer.linear, linear_tmp_, mixed_, branch_, cache.conv, cache.recurrent,
                                        c.lin_k_heads, c.lin_v_heads, c.eps, stream);
@@ -651,10 +660,15 @@ private:
             qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
             dump(mixed_, h);
             xsum32(mixed_, mix_tmp_.sums, h, stream);
-            gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+            if (proposed) {
+                gemv_q_pair(lm_head_, mixed_, mix_tmp_.sums, seq.logits,
+                            mtp_head_input_, mtp_head_sums_, mtp_logits_, stream);
+            } else {
+                gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+            }
         }
         ++seq.position;
-        return proposal;
+        return proposed;
     }
 };
 
