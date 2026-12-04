@@ -51,7 +51,7 @@ __global__ void append_values(const float* v, __half* cache, int width) {
 }
 
 __global__ void append_index_key(const float* key, const float* scale, float* accumulator,
-                                 float* compressed, Qwen4SparseConfig c, int pos) {
+                                 float* compressed, Qwen4SparseConfig c, int pos, int rope_offset) {
     __shared__ float normalized[256];
     __shared__ float reduction[32];
     const int i = threadIdx.x;
@@ -72,7 +72,7 @@ __global__ void append_index_key(const float* key, const float* scale, float* ac
     __syncthreads();
     if (i < c.index_dim) {
         compressed[size_t(pos / c.group) * c.index_dim + i] =
-            rotate_component(normalized, i, c.rope_dim, pos - slot, c.rope_theta);
+            rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta);
     }
 }
 
@@ -149,7 +149,8 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
                             const Qwen4SparseState& state, const Qwen4SparseScratch& tmp,
                             const float* input, float* output, int pos,
                             std::span<float> host_scores, std::span<int> host_order,
-                            std::span<int> host_selected, cudaStream_t stream) {
+                            std::span<int> host_selected, cudaStream_t stream,
+                            bool cache_only, int rope_offset) {
     constexpr int threads = 256;
     if (pos < 0 || pos >= state.capacity || c.kv_heads <= 0 || c.heads <= 0 || c.heads % c.kv_heads ||
         c.head_dim <= 0 || c.head_dim > threads || c.index_dim <= 0 || c.index_dim > threads ||
@@ -159,19 +160,22 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
     }
     const int kv_width = c.kv_heads * c.head_dim;
     xsum32(input, tmp.sums, w.q.K, stream);
-    gemv_q(w.q, input, tmp.sums, tmp.q, nullptr, stream);
+    if (!cache_only) gemv_q(w.q, input, tmp.sums, tmp.q, nullptr, stream);
     gemv_q(w.k, input, tmp.sums, tmp.k, nullptr, stream);
     gemv_q(w.v, input, tmp.sums, tmp.v, nullptr, stream);
     gemv_q(w.index_qk, input, tmp.sums, tmp.index_qk, nullptr, stream);
 
-    normalize_projected<<<c.heads, threads, 0, stream>>>(
-        tmp.q, w.q_scale, 2 * c.head_dim, c.head_dim, c, pos, tmp.q_norm, nullptr);
+    if (!cache_only) {
+        normalize_projected<<<c.heads, threads, 0, stream>>>(
+            tmp.q, w.q_scale, 2 * c.head_dim, c.head_dim, c, pos + rope_offset, tmp.q_norm, nullptr);
+    }
     normalize_projected<<<c.kv_heads, threads, 0, stream>>>(
-        tmp.k, w.k_scale, c.head_dim, c.head_dim, c, pos, nullptr, state.k + size_t(pos) * kv_width);
+        tmp.k, w.k_scale, c.head_dim, c.head_dim, c, pos + rope_offset, nullptr, state.k + size_t(pos) * kv_width);
     append_values<<<(kv_width + threads - 1) / threads, threads, 0, stream>>>(
         tmp.v, state.v + size_t(pos) * kv_width, kv_width);
     append_index_key<<<1, threads, 0, stream>>>(
-        tmp.index_qk + c.index_heads * c.index_dim, w.index_k_scale, state.index_sum, state.index_keys, c, pos);
+        tmp.index_qk + c.index_heads * c.index_dim, w.index_k_scale, state.index_sum, state.index_keys, c, pos, rope_offset);
+    if (cache_only) return;
 
     const int groups = (pos + 1) / c.group;
     const int keep = c.budget / c.group;
@@ -185,7 +189,7 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
         }
 
         normalize_projected<<<c.index_heads, threads, 0, stream>>>(
-            tmp.index_qk, w.index_q_scale, c.index_dim, c.index_dim, c, pos, tmp.index_q_norm, nullptr);
+            tmp.index_qk, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, tmp.index_q_norm, nullptr);
         score_groups<<<groups, threads, 0, stream>>>(tmp.index_q_norm, state.index_keys, tmp.group_scores, c);
         QV_CUDA_CHECK(cudaMemcpyAsync(host_scores.data(), tmp.group_scores, groups * sizeof(float),
                                       cudaMemcpyDeviceToHost, stream));

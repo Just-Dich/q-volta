@@ -53,6 +53,32 @@ private:
     std::vector<void*> allocations_;
 };
 
+class MappedHostStorage {
+public:
+    ~MappedHostStorage() {
+        for (auto* p : allocations_) cudaFreeHost(p);
+    }
+
+    template<class T>
+    T* alloc(size_t count) {
+        if (!count) return nullptr;
+        T* host = nullptr;
+        check(cudaHostAlloc(&host, count * sizeof(T), cudaHostAllocMapped));
+        try {
+            T* device = nullptr;
+            check(cudaHostGetDevicePointer(&device, host, 0));
+            allocations_.push_back(host);
+            return device;
+        } catch (...) {
+            cudaFreeHost(host);
+            throw;
+        }
+    }
+
+private:
+    std::vector<void*> allocations_;
+};
+
 struct CudaStream {
     CudaStream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
     ~CudaStream() { cudaStreamDestroy(value); }
@@ -62,6 +88,11 @@ struct CudaStream {
 __global__ void transform_weights(float* x, int n, bool log_decay) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] = log_decay ? -expf(x[i]) : 1.0f + x[i];
+}
+
+__global__ void add_embedding(float* residual, const float* embedding, int features, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < features) residual[i] += embedding[i % hidden];
 }
 
 struct Layer {
@@ -87,6 +118,8 @@ struct Sequence {
     int position = 0;
     std::unique_ptr<Qwen4NgramIndex> index;
     float* logits = nullptr;
+    float* last_hidden = nullptr;
+    Qwen4SparseState mtp_cache{};
     std::vector<LayerState> layers;
 };
 
@@ -97,7 +130,7 @@ public:
         cfg_ = model.cfg;
         const auto& c = cfg_;
         const auto& q = c.qwen4;
-        if (options.mtp) throw std::runtime_error("Qwen4 CUDA currently requires --no-mtp");
+        if (options.mtp && options.mtp_depth != 1) throw std::runtime_error("Qwen4 MTP supports depth 1");
         if (opt_.max_ctx <= 0 || opt_.n_seq <= 0 || c.hidden <= 0 || c.vocab <= 0 ||
             q.streams <= 0 || q.mix_rank <= 0 || q.experts <= 0 || q.topk <= 0 || q.topk > q.experts ||
             c.inter <= 0 || q.shared_width <= 0 || q.ple_layers.size() > 1 ||
@@ -122,6 +155,7 @@ public:
                    q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
         upload_weights(model);
         bind(model);
+        if (options.mtp) bind_mtp(model);
         allocate_workspaces();
 
         for (int i = 0; i < opt_.n_seq; ++i) {
@@ -171,15 +205,27 @@ public:
         out.reserve(count);
         int token = first;
         for (int i = 0; i < count; ++i) {
-            step(token, pos + i);
-            token = argmax();
+            const int proposal = forward(token, pos + i, true, true);
+            const int verified = argmax();
+            if (proposal >= 0) {
+                ++mtp_stats_.cycles;
+                ++mtp_stats_.drafted;
+                if (proposal == verified) ++mtp_stats_.accepted;
+            } else {
+                ++mtp_stats_.plain_steps;
+            }
+            token = proposal == verified ? proposal : verified;
             out.push_back(token);
         }
     }
 
-    int argmax() override {
+    void mtp_stats(MtpStats& out) const override { out = mtp_stats_; }
+
+    int argmax() override { return best(sequence().logits); }
+
+    int best(const float* logits) {
         int result = 0;
-        cuda::argmax(sequence().logits, cfg_.vocab, arg_, stream_.value);
+        cuda::argmax(logits, cfg_.vocab, arg_, stream_.value);
         check(cudaMemcpyAsync(&result, arg_, sizeof(int), cudaMemcpyDeviceToHost, stream_.value));
         sync();
         return result;
@@ -219,6 +265,7 @@ public:
 private:
     const EngineOptions opt_;
     CudaStorage weights_, state_;
+    MappedHostStorage host_cache_;
     CudaStream stream_;
     uint8_t* file_ = nullptr;
     std::unique_ptr<Qwen4NgramTable> ngrams_;
@@ -229,7 +276,13 @@ private:
 
     QMat embeddings_{}, lm_head_{};
     Qwen4GatedResidualWeights final_mix_{};
-    Qwen4SparseConfig sparse_{};
+    Layer mtp_layer_{};
+    Qwen4GatedResidualWeights mtp_mix_{};
+    QMat mtp_embed_{}, mtp_hidden_{};
+    float *mtp_embed_norm_ = nullptr, *mtp_hidden_norm_ = nullptr;
+    Qwen4SparseConfig sparse_{}, mtp_sparse_{};
+    MtpStats mtp_stats_{};
+    float *mtp_embedding_ = nullptr, *mtp_logits_ = nullptr;
     Qwen4GatedResidualScratch mix_tmp_{};
     Qwen4MoeScratch moe_tmp_{};
     Qwen4LinearAttentionScratch linear_tmp_{};
@@ -310,6 +363,39 @@ private:
                 inject ? dense(model, prefix + "block_inject_weight.weight", size_t(cfg_.qwen4.streams) * f) : nullptr};
     }
 
+    void bind_branches(const ModelFile& model, const std::string& base, Layer& layer) {
+        const int h = cfg_.hidden;
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        layer.attn_mix = mixer(model, base + "attn_hyper_connection.", true);
+        layer.mlp_mix = mixer(model, base + "mlp_hyper_connection.", true);
+        const auto m = base + "mlp.";
+        layer.mlp = {dense(model, m + "gate.weight", size_t(q.experts) * h),
+                     dense(model, m + "shared_expert_gate.weight", h),
+                     quant(model, m + "experts.gate_up_proj", 2 * c.inter, h, q.experts),
+                     quant(model, m + "experts.down_proj", h, c.inter, q.experts),
+                     quant(model, m + "shared_expert.gate_proj.weight", q.shared_width, h),
+                     quant(model, m + "shared_expert.up_proj.weight", q.shared_width, h),
+                     quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width)};
+    }
+
+    Qwen4SparseWeights bind_sparse(const ModelFile& model, const std::string& base) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden;
+        const auto a = base + "self_attn.";
+        const int hd = c.head_dim, qwidth = c.n_heads * hd, kv = c.n_kv_heads * hd;
+        return {quant(model, a + "q_proj.weight", 2 * qwidth, h),
+                     quant(model, a + "k_proj.weight", kv, h),
+                     quant(model, a + "v_proj.weight", kv, h),
+                     quant(model, a + "indexer.index_qk_proj.weight", (q.index_heads + 1) * q.index_dim, h),
+                     quant(model, a + "o_proj.weight", h, qwidth),
+                     transform(model, a + "q_norm.weight", hd),
+                     transform(model, a + "k_norm.weight", hd),
+                     transform(model, a + "indexer.q_layernorm.weight", q.index_dim),
+                     transform(model, a + "indexer.k_layernorm.weight", q.index_dim)};
+    }
+
     void bind(const ModelFile& model) {
         const auto& c = cfg_;
         const auto& q = c.qwen4;
@@ -321,29 +407,10 @@ private:
         for (int i = 0; i < c.n_layers; ++i) {
             const std::string base = prefix + "layers." + std::to_string(i) + ".";
             Layer layer;
-            layer.attn_mix = mixer(model, base + "attn_hyper_connection.", true);
-            layer.mlp_mix = mixer(model, base + "mlp_hyper_connection.", true);
-            const auto m = base + "mlp.";
-            layer.mlp = {dense(model, m + "gate.weight", size_t(q.experts) * h),
-                         dense(model, m + "shared_expert_gate.weight", h),
-                         quant(model, m + "experts.gate_up_proj", 2 * c.inter, h, q.experts),
-                         quant(model, m + "experts.down_proj", h, c.inter, q.experts),
-                         quant(model, m + "shared_expert.gate_proj.weight", q.shared_width, h),
-                         quant(model, m + "shared_expert.up_proj.weight", q.shared_width, h),
-                         quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width)};
+            bind_branches(model, base, layer);
             layer.sparse = c.is_attn.at(i);
             if (layer.sparse) {
-                const auto a = base + "self_attn.";
-                const int hd = c.head_dim, qwidth = c.n_heads * hd, kv = c.n_kv_heads * hd;
-                layer.qsa = {quant(model, a + "q_proj.weight", 2 * qwidth, h),
-                             quant(model, a + "k_proj.weight", kv, h),
-                             quant(model, a + "v_proj.weight", kv, h),
-                             quant(model, a + "indexer.index_qk_proj.weight", (q.index_heads + 1) * q.index_dim, h),
-                             quant(model, a + "o_proj.weight", h, qwidth),
-                             transform(model, a + "q_norm.weight", hd),
-                             transform(model, a + "k_norm.weight", hd),
-                             transform(model, a + "indexer.q_layernorm.weight", q.index_dim),
-                             transform(model, a + "indexer.k_layernorm.weight", q.index_dim)};
+                layer.qsa = bind_sparse(model, base);
             } else {
                 const auto a = base + "linear_attn.";
                 const int v = c.lin_v_heads * c.lin_v_dim;
@@ -370,6 +437,30 @@ private:
             }
             layers_.push_back(layer);
         }
+    }
+
+    void bind_mtp(const ModelFile& main) {
+        auto path = std::filesystem::path(main.bin_path);
+        path.replace_extension();
+        auto sidecar = ModelFile::open(opt_.mtp_file.empty() ? path.string() + "-mtp.qv" : opt_.mtp_file);
+        if (sidecar.cfg.arch != "qwen4_mtp" || sidecar.cfg.hidden != cfg_.hidden ||
+            sidecar.cfg.qwen4.streams != cfg_.qwen4.streams ||
+            sidecar.cfg.qwen4.experts != cfg_.qwen4.experts) {
+            throw std::runtime_error("incompatible Qwen4 MTP sidecar");
+        }
+        auto* main_weights = file_;
+        upload_weights(sidecar);
+        mtp_layer_.sparse = true;
+        bind_branches(sidecar, "mtp.layers.0.", mtp_layer_);
+        mtp_layer_.qsa = bind_sparse(sidecar, "mtp.layers.0.");
+        mtp_sparse_ = sparse_;
+        mtp_mix_ = mixer(sidecar, "mtp.hyper_connection_mixer.", false);
+        const int h = cfg_.hidden;
+        mtp_embed_ = quant(sidecar, "mtp.fc_embedding.weight", h, h);
+        mtp_hidden_ = quant(sidecar, "mtp.fc_hidden.weight", h, h);
+        mtp_embed_norm_ = transform(sidecar, "mtp.pre_fc_norm_embedding.weight", h);
+        mtp_hidden_norm_ = transform(sidecar, "mtp.pre_fc_norm_hidden.weight", features());
+        file_ = main_weights;
     }
 
     void allocate_workspaces() {
@@ -400,6 +491,10 @@ private:
         qsa_scores_.resize(groups);
         qsa_order_.resize(groups);
         qsa_ids_.resize(selected);
+        if (opt_.mtp) {
+            mtp_embedding_ = ff(h);
+            mtp_logits_ = ff(c.vocab);
+        }
 
         if (ngrams_) {
             const int row = ngrams_->row_width();
@@ -410,18 +505,31 @@ private:
         }
     }
 
+    Qwen4SparseState allocate_sparse(int cap) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const size_t count = size_t(cap) * c.n_kv_heads * c.head_dim;
+        const bool host = cap >= 32768;
+        auto kv = [&] { return host ? host_cache_.alloc<__half>(count) : state_.alloc<__half>(count); };
+        const size_t index_count = size_t(cap / q.index_group) * q.index_dim;
+        auto* index = host ? host_cache_.alloc<float>(index_count) : state_.alloc<float>(index_count);
+        return {kv(), kv(), index, state_.alloc<float>(q.index_dim), cap};
+    }
+
     void allocate_sequence(Sequence& sequence) {
         const auto& c = cfg_;
         const auto& q = c.qwen4;
         const int cap = opt_.max_ctx;
         auto ff = [&](size_t n) { return state_.alloc<float>(n); };
         sequence.logits = ff(c.vocab);
+        if (opt_.mtp) {
+            sequence.last_hidden = ff(features());
+            sequence.mtp_cache = allocate_sparse(cap);
+        }
         for (const auto& layer : layers_) {
             LayerState state;
             if (layer.sparse) {
-                const size_t count = size_t(cap) * c.n_kv_heads * c.head_dim;
-                state.qsa = {state_.alloc<__half>(count), state_.alloc<__half>(count),
-                             ff(size_t(cap / q.index_group) * q.index_dim), ff(q.index_dim), cap};
+                state.qsa = allocate_sparse(cap);
             } else {
                 state.conv = ff(size_t(linear_width()) * 3);
                 state.recurrent = ff(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim);
@@ -440,7 +548,39 @@ private:
         sync();
     }
 
-    void forward(int token, int pos, bool need_logits) {
+    int draft(Sequence& seq, int pos, bool propose) {
+        if (!opt_.mtp || pos == 0) return -1;
+        const int h = cfg_.hidden, streams = cfg_.qwen4.streams;
+        const float eps = cfg_.eps;
+        const auto stream = stream_.value;
+        const auto& layer = mtp_layer_;
+        embed(embeddings_, token_, branch_, stream);
+        rmsnorm(branch_, mtp_embed_norm_, mixed_, mix_tmp_.sums, h, eps, stream);
+        gemv_q(mtp_embed_, mixed_, mix_tmp_.sums, mtp_embedding_, nullptr, stream);
+        for (int j = 0; j < streams; ++j) {
+            const int offset = j * h;
+            rmsnorm(seq.last_hidden + offset, mtp_hidden_norm_ + offset,
+                    mixed_, mix_tmp_.sums, h, eps, stream);
+            gemv_q(mtp_hidden_, mixed_, mix_tmp_.sums, residual_ + offset, nullptr, stream);
+        }
+        add_embedding<<<(features() + 255) / 256, 256, 0, stream>>>(
+            residual_, mtp_embedding_, features(), h);
+        qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+        // Position zero of the draft sequence pairs main hidden[0] with token[1].
+        qwen4_sparse_attention(mtp_sparse_, layer.qsa, seq.mtp_cache, sparse_tmp_, mixed_, branch_, pos - 1,
+                               qsa_scores_, qsa_order_, qsa_ids_, stream, !propose, 1);
+        if (!propose) return -1;
+        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+        qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+        qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, cfg_.qwen4.normalize_topk, stream);
+        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+        qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mixed_, nullptr, streams, h, eps, stream);
+        xsum32(mixed_, mix_tmp_.sums, h, stream);
+        gemv_q(lm_head_, mixed_, mix_tmp_.sums, mtp_logits_, nullptr, stream);
+        return best(mtp_logits_);
+    }
+
+    int forward(int token, int pos, bool need_logits, bool propose = false) {
         auto& seq = sequence();
         if (pos != seq.position || pos < 0 || pos >= opt_.max_ctx || token < 0 || token >= cfg_.vocab) {
             throw std::out_of_range("Qwen4 token or non-contiguous position");
@@ -451,6 +591,7 @@ private:
         const int h = c.hidden;
         host_hidden_.clear();
         check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
+        const int proposal = draft(seq, pos, propose);
         embed(embeddings_, token_, residual_, stream);
         for (int i = 1; i < q.streams; ++i) {
             check(cudaMemcpyAsync(residual_ + i * h, residual_, h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
@@ -479,6 +620,10 @@ private:
             qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
             dump(residual_, features());
         }
+        if (opt_.mtp) {
+            check(cudaMemcpyAsync(seq.last_hidden, residual_, size_t(features()) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+        }
         if (need_logits) {
             qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
             dump(mixed_, h);
@@ -486,6 +631,7 @@ private:
             gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
         }
         ++seq.position;
+        return proposal;
     }
 };
 

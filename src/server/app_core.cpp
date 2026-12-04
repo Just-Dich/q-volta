@@ -852,6 +852,7 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         eo.kv_mode = o.kv_mode;
         eo.kv4_kmode = o.kv4_kmode;
         eo.mtp = o.mtp;
+        eo.mtp_file = o.mtp_file;
         eo.mtp_depth = o.mtp_depth;
         eo.threads = o.threads > 0 ? o.threads : (int)std::min(32u, std::max(1u, std::thread::hardware_concurrency()));
         chunk = o.prefill_chunk > 0 ? o.prefill_chunk : (o.ubatch > 0 ? o.ubatch : (backend == "cuda" ? 2048 : 256));

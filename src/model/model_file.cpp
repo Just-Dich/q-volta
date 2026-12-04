@@ -142,7 +142,7 @@ ModelFile ModelFile::open(const std::string& prefix_in) {
         g.ngram.total_rows = n["total_rows"].i64();
         g.ngram.row_width = (int)n["row_width"].i64();
     } else if (g.arch != "inkling2_mtp") {  // the MTP sidecar (tools/convert_inkling_mtp.py) only carries tensors; the engine hardcodes + checks its shapes
-        g.inter = (int)c[g.is_qwen4() ? "moe_intermediate_size" : "intermediate_size"].i64();
+        g.inter = (int)c[(g.is_qwen4() || g.arch == "qwen4_mtp") ? "moe_intermediate_size" : "intermediate_size"].i64();
         const auto& rp = c["rope_parameters"];
         g.rope_theta = rp["rope_theta"].num();
         g.rope_dim = (int)(g.head_dim * rp["partial_rotary_factor"].num());
@@ -153,7 +153,7 @@ ModelFile ModelFile::open(const std::string& prefix_in) {
         g.conv_k = (int)c["linear_conv_kernel_dim"].i64();
         for (const auto& t : c["layer_types"].a) g.is_attn.push_back(t.str() == "full_attention");
         if ((int)g.is_attn.size() != g.n_layers) throw std::runtime_error("layer_types size mismatch");
-        if (g.is_qwen4()) {
+        if (g.is_qwen4() || g.arch == "qwen4_mtp") {
             auto& q = g.qwen4;
             q.streams = c["hc_count"].i64();
             q.mix_rank = c["hc_lowrank"].i64();

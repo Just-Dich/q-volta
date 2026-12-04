@@ -45,6 +45,7 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
                             const Qwen4SparseState& state, const Qwen4SparseScratch& tmp,
                             const float* input, float* output, int pos,
                             std::span<float> host_scores, std::span<int> host_order,
-                            std::span<int> host_selected, cudaStream_t stream);
+                            std::span<int> host_selected, cudaStream_t stream,
+                            bool cache_only = false, int rope_offset = 0);
 
 } // namespace qv::cuda
