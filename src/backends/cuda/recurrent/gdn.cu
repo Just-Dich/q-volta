@@ -1,5 +1,5 @@
-// Gated DeltaNet single-token decode step (Qwen3.5 / Qwen3.8 linear-attention layers).
-// Semantics follow transformers torch_recurrent_gated_delta_rule + Qwen3_5RMSNormGated exactly.
+// Gated DeltaNet single-token decode for Qwen linear-attention layers.
+// The recurrence is shared. Qwen4 uses a sigmoid gate after RMSNorm.
 #include "../common.cuh"
 #include "gdn.h"
 #include "../kernels/q8.cuh"
@@ -104,11 +104,11 @@ __global__ void __launch_bounds__(DV) gdn_step_kernel(GdnStepArgs a) {
             o = fmaf(s[k], qs[k], o);
         }
 
-        // gated RMSNorm over the head:  (o * rsqrt(mean(o^2)+eps)) * w * silu(z)
+        // gated RMSNorm over the head:  (o * rsqrt(mean(o^2)+eps)) * w * gate(z)
         float oss = block_sum(o * o, red);
         float r = rsqrtf(oss / DV + a.eps);
         float z = a.z[(size_t)tk * a.n_v_heads * DV + h * DV + t];
-        const float y = (o * r) * a.norm_w[t] * silu(z);
+        const float y = (o * r) * a.norm_w[t] * (a.sigmoid_gate ? 1.f / (1.f + expf(-z)) : silu(z));
         a.out[(size_t)tk * a.out_stride + h * DV + t] = y;
         if (a.q8.q) q8_store_chunk(y, tk * (a.n_v_heads * DV / 32) + ((h * DV + t) >> 5), a.q8);
     }

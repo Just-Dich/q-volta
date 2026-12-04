@@ -30,8 +30,27 @@ struct InklingConfig {
     int n_applications(int n_layers) const { return n_layers + (loop_passes - 1) * (loop_end - loop_start); }
 };
 
+struct Qwen4NgramConfig {
+    std::vector<int64_t> multipliers, head_sizes, head_offsets, row_starts;
+    int64_t total_rows = 0;
+    int row_width = 0;
+};
+
+struct Qwen4Config {
+    int streams = 0, mix_rank = 0;
+    int experts = 0, topk = 0, shared_width = 0;
+    int ple_width = 0, ple_taps = 0, ple_dilation = 0;
+    int index_heads = 0, index_kv_heads = 0, index_dim = 0;
+    int index_group = 0, index_budget = 0;
+    bool normalize_topk = true;
+    std::vector<int> ple_layers; // zero-based
+};
+
 struct Config {
     std::string arch = "qwen3_5";  // "inkling2_loop" for Inkling-2-Mini files
+    Qwen4NgramConfig ngram;
+    Qwen4Config qwen4;
+    bool is_qwen4() const { return arch == "qwen4_moe"; }
     InklingConfig ink;             // valid when arch == "inkling2_loop"
     bool is_inkling() const { return arch == "inkling2_loop"; }
     int hidden = 0, inter = 0, n_layers = 0, vocab = 0;
