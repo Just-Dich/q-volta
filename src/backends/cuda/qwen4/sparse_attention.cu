@@ -226,10 +226,13 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
                                       cudaMemcpyDeviceToHost, stream));
         QV_CUDA_CHECK(cudaStreamSynchronize(stream));
         std::iota(host_order.begin(), host_order.begin() + groups, 0);
-        std::partial_sort(host_order.begin(), host_order.begin() + keep, host_order.begin() + groups,
-                          [&](int a, int b) {
-                              return host_scores[a] == host_scores[b] ? a < b : host_scores[a] > host_scores[b];
-                          });
+        const auto first = host_order.begin();
+        const auto boundary = first + keep;
+        const auto better = [&](int a, int b) {
+            return host_scores[a] == host_scores[b] ? a < b : host_scores[a] > host_scores[b];
+        };
+        std::nth_element(first, boundary, first + groups, better);
+        std::sort(first, boundary, better);
         for (int i = 0; i < keep * c.group; ++i) {
             host_selected[i] = host_order[i / c.group] * c.group + i % c.group;
         }
