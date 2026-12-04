@@ -158,6 +158,23 @@ public:
         if (options.mtp) bind_mtp(model);
         allocate_workspaces();
 
+        if (opt_.max_ctx >= 32768) {
+            const size_t sparse_layers = std::count_if(layers_.begin(), layers_.end(),
+                [](const Layer& layer) { return layer.sparse; }) + size_t(opt_.mtp);
+            size_t free_bytes = 0, total_bytes = 0;
+            check(cudaMemGetInfo(&free_bytes, &total_bytes));
+            const size_t index_bytes = size_t(opt_.max_ctx / q.index_group) * q.index_dim * sizeof(float);
+            const size_t index_copies = sparse_layers * opt_.n_seq;
+            // Keep the frequently scanned index on GPU when there is room
+            // for all layers plus recurrent state and CUDA allocations.
+            constexpr size_t reserve = 128u << 20;
+            const size_t recurrent_bytes = size_t(layers_.size() - (sparse_layers - size_t(opt_.mtp))) *
+                opt_.n_seq * (size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim + size_t(linear_width()) * 3) * sizeof(float);
+            if (free_bytes > reserve + recurrent_bytes && index_copies != 0) {
+                keep_index_on_device_ = index_bytes <= (free_bytes - reserve - recurrent_bytes) / index_copies;
+            }
+        }
+
         for (int i = 0; i < opt_.n_seq; ++i) {
             sequences_.emplace_back(ngrams_.get());
             allocate_sequence(sequences_.back());
@@ -273,6 +290,7 @@ private:
     std::vector<Layer> layers_;
     std::vector<Sequence> sequences_;
     int active_ = 0;
+    bool keep_index_on_device_ = false;
 
     QMat embeddings_{}, lm_head_{};
     Qwen4GatedResidualWeights final_mix_{};
@@ -516,7 +534,8 @@ private:
         const bool host = cap >= 32768;
         auto kv = [&] { return host ? host_cache_.alloc<__half>(count) : state_.alloc<__half>(count); };
         const size_t index_count = size_t(cap / q.index_group) * q.index_dim;
-        auto* index = host ? host_cache_.alloc<float>(index_count) : state_.alloc<float>(index_count);
+        auto* index = host && !keep_index_on_device_
+            ? host_cache_.alloc<float>(index_count) : state_.alloc<float>(index_count);
         return {kv(), kv(), index, state_.alloc<float>(q.index_dim), cap};
     }
 

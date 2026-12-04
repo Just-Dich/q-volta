@@ -76,18 +76,36 @@ __global__ void append_index_key(const float* key, const float* scale, float* ac
     }
 }
 
-__global__ void score_groups(const float* query, const float* keys, float* scores, Qwen4SparseConfig c) {
-    __shared__ float reduction[32];
-    const float* key = keys + size_t(blockIdx.x) * c.index_dim;
-    const int i = threadIdx.x;
+constexpr int index_warps = 4;
+constexpr int index_threads = index_warps * 32;
+
+__global__ void score_groups(const float* query, const float* keys, float* scores,
+                             Qwen4SparseConfig c, int groups) {
+    const int group = blockIdx.x * index_warps + threadIdx.x / 32;
+    if (group >= groups) return;
+    const int lane = threadIdx.x % 32;
+    const float* key = keys + size_t(group) * c.index_dim;
+
+    // One warp handles a group, with no block barriers between index heads.
     float combined = 0.0f;
-    for (int h = 0; h < c.index_heads; ++h) {
-        const float x = i < c.index_dim ? query[h * c.index_dim + i] * key[i] : 0.0f;
-        combined += fmaxf(block_sum(x, reduction), 0.0f);
+    if (c.index_dim == 128) {
+        const float k0 = key[lane], k1 = key[lane + 32];
+        const float k2 = key[lane + 64], k3 = key[lane + 96];
+        for (int h = 0; h < c.index_heads; ++h) {
+            const float* q = query + h * 128 + lane;
+            const float dot = k0 * q[0] + k1 * q[32] + k2 * q[64] + k3 * q[96];
+            combined += fmaxf(warp_sum(dot), 0.0f);
+        }
+    } else {
+        for (int h = 0; h < c.index_heads; ++h) {
+            float dot = 0.0f;
+            for (int i = lane; i < c.index_dim; i += 32) {
+                dot += query[h * c.index_dim + i] * key[i];
+            }
+            combined += fmaxf(warp_sum(dot), 0.0f);
+        }
     }
-    if (i == 0) {
-        scores[blockIdx.x] = combined * rsqrtf(float(c.index_dim));
-    }
+    if (lane == 0) scores[group] = combined * rsqrtf(float(c.index_dim));
 }
 
 // Copy each selected host row once. All query heads then reuse the
@@ -202,7 +220,8 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
 
         normalize_projected<<<c.index_heads, threads, 0, stream>>>(
             tmp.index_qk, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, tmp.index_q_norm, nullptr);
-        score_groups<<<groups, threads, 0, stream>>>(tmp.index_q_norm, state.index_keys, tmp.group_scores, c);
+        score_groups<<<(groups + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
+            tmp.index_q_norm, state.index_keys, tmp.group_scores, c, groups);
         QV_CUDA_CHECK(cudaMemcpyAsync(host_scores.data(), tmp.group_scores, groups * sizeof(float),
                                       cudaMemcpyDeviceToHost, stream));
         QV_CUDA_CHECK(cudaStreamSynchronize(stream));
