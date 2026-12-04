@@ -37,6 +37,8 @@ struct Qwen4SparseScratch {
     float* logits;              // heads * (budget + group - 1)
     float* mixed;               // heads * head_dim
     float* sums;                // max(q.K, out.K) / 32
+    __half* gathered_k = nullptr;  // [budget + group - 1, kv_heads * head_dim]
+    __half* gathered_v = nullptr;
 };
 
 // Workspace vectors on the host are needed only beyond the sparse budget.

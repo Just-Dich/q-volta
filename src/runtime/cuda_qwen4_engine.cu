@@ -488,6 +488,10 @@ private:
         sparse_tmp_ = {ff(2 * a), ff(k), ff(k), ff((q.index_heads + 1) * q.index_dim),
                        ff(a), ff(q.index_heads * q.index_dim), ff(groups), state_.alloc<int>(selected),
                        ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
+        if (opt_.max_ctx >= 32768) {
+            sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(selected) * k);
+            sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(selected) * k);
+        }
         qsa_scores_.resize(groups);
         qsa_order_.resize(groups);
         qsa_ids_.resize(selected);

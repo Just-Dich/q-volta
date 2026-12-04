@@ -90,6 +90,18 @@ __global__ void score_groups(const float* query, const float* keys, float* score
     }
 }
 
+// Copy each selected host row once. All query heads then reuse the
+// GPU-resident row, including heads that share the same K/V projection.
+__global__ void gather_kv(const __half* keys, const __half* values, const int* ids,
+                          __half* gathered_k, __half* gathered_v, int width) {
+    const size_t source = size_t(ids ? ids[blockIdx.x] : blockIdx.x) * width;
+    const size_t target = size_t(blockIdx.x) * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x) {
+        gathered_k[target + i] = keys[source + i];
+        gathered_v[target + i] = values[source + i];
+    }
+}
+
 __global__ void score_tokens(const float* q, const __half* keys, const int* ids,
                              float* scores, Qwen4SparseConfig c, int count) {
     __shared__ float reduction[32];
@@ -210,9 +222,16 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
         ids = tmp.selected;
     }
 
-    score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(
-        tmp.q_norm, state.k, ids, tmp.logits, c, count);
-    combine_tokens<<<c.heads, threads, 0, stream>>>(tmp.logits, state.v, ids, tmp.q, tmp.mixed, c, count);
+    const __half* keys = state.k;
+    const __half* values = state.v;
+    if (tmp.gathered_k) {
+        gather_kv<<<count, threads, 0, stream>>>(keys, values, ids, tmp.gathered_k, tmp.gathered_v, kv_width);
+        keys = tmp.gathered_k;
+        values = tmp.gathered_v;
+        ids = nullptr;
+    }
+    score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(tmp.q_norm, keys, ids, tmp.logits, c, count);
+    combine_tokens<<<c.heads, threads, 0, stream>>>(tmp.logits, values, ids, tmp.q, tmp.mixed, c, count);
     xsum32(tmp.mixed, tmp.sums, w.out.K, stream);
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
 }
