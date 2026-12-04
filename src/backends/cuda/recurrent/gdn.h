@@ -22,6 +22,7 @@ struct GdnStepArgs {
     size_t snap_stride = 0; // floats between snapshots
     int conv_stride = 0;    // floats per conv_out row
     int out_stride = 0;     // floats per out row (q8 rows use Hv*dv/32 chunks)
+    bool sigmoid_gate = false; // Qwen4 uses sigmoid for the output gate
 };
 
 void conv_step(const float* in, const float* w, float* state, float* out, int C, cudaStream_t s, float* snap = nullptr);

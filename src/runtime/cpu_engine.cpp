@@ -1357,6 +1357,9 @@ class CpuEngine final : public Engine {
 std::unique_ptr<Engine> make_cpu_inkling_engine(const ModelFile& mf, const EngineOptions& opt);  // cpu_inkling_engine.cpp
 
 std::unique_ptr<Engine> make_cpu_engine(const ModelFile& mf, const EngineOptions& opt) {
+    if (mf.cfg.arch == "qwen4_moe" || mf.cfg.arch == "qwen4_ngram") {
+        throw std::runtime_error("Qwen4 inference is not implemented");
+    }
     if (mf.cfg.is_inkling()) return make_cpu_inkling_engine(mf, opt);
     return std::make_unique<CpuEngine>(mf, opt);
 }

@@ -133,8 +133,16 @@ ModelFile ModelFile::open(const std::string& prefix_in) {
         n.w13_interleaved = k["w13_layout"].str() == "interleaved";
         n.max_position = k["max_position"].i64();
         if ((int)(n.global_layers.size() + n.local_layers.size()) != g.n_layers) throw std::runtime_error("global/local layer lists do not cover all layers");
+    } else if (g.arch == "qwen4_ngram") {
+        const auto& n = c["ngram"];
+        for (const auto& v : n["multipliers"].a) g.ngram.multipliers.push_back(std::stoll(v.str()));
+        for (const auto& v : n["head_sizes"].a) g.ngram.head_sizes.push_back(v.i64());
+        for (const auto& v : n["head_offsets"].a) g.ngram.head_offsets.push_back(v.i64());
+        for (const auto& v : n["row_starts"].a) g.ngram.row_starts.push_back(v.i64());
+        g.ngram.total_rows = n["total_rows"].i64();
+        g.ngram.row_width = (int)n["row_width"].i64();
     } else if (g.arch != "inkling2_mtp") {  // the MTP sidecar (tools/convert_inkling_mtp.py) only carries tensors; the engine hardcodes + checks its shapes
-        g.inter = (int)c["intermediate_size"].i64();
+        g.inter = (int)c[g.is_qwen4() ? "moe_intermediate_size" : "intermediate_size"].i64();
         const auto& rp = c["rope_parameters"];
         g.rope_theta = rp["rope_theta"].num();
         g.rope_dim = (int)(g.head_dim * rp["partial_rotary_factor"].num());
@@ -145,6 +153,30 @@ ModelFile ModelFile::open(const std::string& prefix_in) {
         g.conv_k = (int)c["linear_conv_kernel_dim"].i64();
         for (const auto& t : c["layer_types"].a) g.is_attn.push_back(t.str() == "full_attention");
         if ((int)g.is_attn.size() != g.n_layers) throw std::runtime_error("layer_types size mismatch");
+        if (g.is_qwen4()) {
+            auto& q = g.qwen4;
+            q.streams = c["hc_count"].i64();
+            q.mix_rank = c["hc_lowrank"].i64();
+            q.experts = c["num_experts"].i64();
+            q.topk = c["num_experts_per_tok"].i64();
+            q.shared_width = c["shared_expert_intermediate_size"].i64();
+            q.ple_width = c["ple_embed_dim"].i64();
+            q.ple_taps = c["ple_conv_kernel_size"].i64();
+            q.ple_dilation = c["ngram_size"].i64();
+            for (const auto& layer : c["ple_layer_ids"].a) {
+                const auto id = layer.i64();
+                if (id < 1 || id > g.n_layers) {
+                    throw std::runtime_error("Qwen4 PLE layer outside the model");
+                }
+                q.ple_layers.push_back(int(id) - 1);
+            }
+            q.index_heads = c["indexer_n_heads"].i64();
+            q.index_kv_heads = c["indexer_kv_heads"].i64();
+            q.index_dim = c["indexer_head_dim"].i64();
+            q.index_group = c["indexer_compress_ratio"].i64();
+            q.index_budget = c["indexer_budget"].i64();
+            if (c.has("norm_topk_prob")) q.normalize_topk = c["norm_topk_prob"].b;
+        }
     }
 
     for (const auto& [name, v] : root["tensors"].o) {

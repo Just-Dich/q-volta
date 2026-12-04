@@ -1,0 +1,498 @@
+#include "qv/engine.h"
+
+#include "../backends/cuda/kernels/elementwise.h"
+#include "../backends/cuda/qwen4/gated_residual.h"
+#include "../backends/cuda/qwen4/linear_attention.h"
+#include "../backends/cuda/qwen4/moe.h"
+#include "../backends/cuda/qwen4/ple.h"
+#include "../backends/cuda/qwen4/sparse_attention.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <utility>
+
+namespace qv {
+namespace {
+
+using namespace cuda;
+constexpr auto lm = "model.language_model.";
+
+void check(cudaError_t result) {
+    if (result != cudaSuccess) {
+        throw std::runtime_error(std::string("Qwen4 CUDA: ") + cudaGetErrorString(result));
+    }
+}
+
+class CudaStorage {
+public:
+    ~CudaStorage() {
+        for (auto* p : allocations_) cudaFree(p);
+    }
+
+    template<class T>
+    T* alloc(size_t count) {
+        if (count == 0) return nullptr;
+        T* p = nullptr;
+        check(cudaMalloc(&p, count * sizeof(T)));
+        try {
+            allocations_.push_back(p);
+        } catch (...) {
+            cudaFree(p);
+            throw;
+        }
+        bytes_ += count * sizeof(T);
+        return p;
+    }
+
+    size_t bytes() const { return bytes_; }
+
+private:
+    size_t bytes_ = 0;
+    std::vector<void*> allocations_;
+};
+
+struct CudaStream {
+    CudaStream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
+    ~CudaStream() { cudaStreamDestroy(value); }
+    cudaStream_t value = nullptr;
+};
+
+__global__ void transform_weights(float* x, int n, bool log_decay) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = log_decay ? -expf(x[i]) : 1.0f + x[i];
+}
+
+struct Layer {
+    bool sparse = false;
+    bool ple = false;
+    Qwen4GatedResidualWeights attn_mix{}, mlp_mix{};
+    Qwen4MoeWeights mlp{};
+    Qwen4LinearAttentionWeights linear{};
+    Qwen4SparseWeights qsa{};
+    Qwen4PleWeights ple_weights{};
+};
+
+struct LayerState {
+    float *conv = nullptr, *recurrent = nullptr, *ple_history = nullptr;
+    Qwen4SparseState qsa{};
+};
+
+struct Sequence {
+    explicit Sequence(const Qwen4NgramTable* table) {
+        if (table) index = std::make_unique<Qwen4NgramIndex>(table->make_index());
+    }
+
+    int position = 0;
+    std::unique_ptr<Qwen4NgramIndex> index;
+    float* logits = nullptr;
+    std::vector<LayerState> layers;
+};
+
+class CudaQwen4Engine final : public Engine {
+public:
+    CudaQwen4Engine(const ModelFile& model, const EngineOptions& options)
+        : opt_(options) {
+        cfg_ = model.cfg;
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        if (options.mtp) throw std::runtime_error("Qwen4 CUDA currently requires --no-mtp");
+        if (opt_.max_ctx <= 0 || opt_.n_seq <= 0 || c.hidden <= 0 || c.vocab <= 0 ||
+            q.streams <= 0 || q.mix_rank <= 0 || q.experts <= 0 || q.topk <= 0 || q.topk > q.experts ||
+            c.inter <= 0 || q.shared_width <= 0 || q.ple_layers.size() > 1 ||
+            q.index_group <= 0 || q.index_budget < q.index_group || q.index_heads <= 0 ||
+            q.index_dim <= 0 || q.index_kv_heads != 1 || c.n_kv_heads <= 0 || c.n_heads <= 0 ||
+            c.head_dim <= 0 || c.conv_k != 4 || c.lin_k_dim != 128 || c.lin_v_dim != 128 ||
+            c.lin_k_heads <= 0 || c.lin_v_heads <= 0 || c.lin_v_heads % c.lin_k_heads != 0) {
+            throw std::runtime_error("unsupported Qwen4 model dimensions");
+        }
+
+        if (!q.ple_layers.empty()) {
+            auto path = std::filesystem::path(model.bin_path);
+            path.replace_extension();
+            ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv");
+            rows_.resize(ngrams_->make_index().head_count());
+            if (rows_.size() * ngrams_->row_width() != size_t(q.ple_width)) {
+                throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
+            }
+        }
+
+        sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
+                   q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
+        upload_weights(model);
+        bind(model);
+        allocate_workspaces();
+
+        for (int i = 0; i < opt_.n_seq; ++i) {
+            sequences_.emplace_back(ngrams_.get());
+            allocate_sequence(sequences_.back());
+            active_ = i;
+            reset();
+        }
+        active_ = 0;
+        sync();
+    }
+
+    ~CudaQwen4Engine() override { cudaStreamSynchronize(stream_.value); }
+
+    int n_seq() const override { return opt_.n_seq; }
+
+    void select_seq(int i) override {
+        if (i < 0 || i >= n_seq()) throw std::out_of_range("Qwen4 sequence index");
+        active_ = i;
+    }
+
+    void step(int token, int pos) override { forward(token, pos, true); }
+
+    void prefill(const int* tokens, int count, int pos) override {
+        if (count < 0 || pos < 0 || pos > opt_.max_ctx || count > opt_.max_ctx - pos) {
+            throw std::out_of_range("Qwen4 prefill exceeds context");
+        }
+        host_prefill_logits_.clear();
+        for (int i = 0; i < count; ++i) {
+            const bool dump = opt_.dump_hidden || bool(opt_.row_logits);
+            forward(tokens[i], pos + i, dump || i + 1 == count);
+            if (dump) {
+                logits(host_logits_);
+                if (opt_.row_logits) opt_.row_logits(pos + i, host_logits_.data());
+                if (opt_.dump_hidden) {
+                    host_prefill_logits_.insert(host_prefill_logits_.end(), host_logits_.begin(), host_logits_.end());
+                }
+            }
+        }
+    }
+
+    void decode_greedy(int first, int pos, int count, std::vector<int>& out, bool) override {
+        if (count < 0 || pos < 0 || pos > opt_.max_ctx || count > opt_.max_ctx - pos) {
+            throw std::out_of_range("Qwen4 decode exceeds context");
+        }
+        out.clear();
+        out.reserve(count);
+        int token = first;
+        for (int i = 0; i < count; ++i) {
+            step(token, pos + i);
+            token = argmax();
+            out.push_back(token);
+        }
+    }
+
+    int argmax() override {
+        int result = 0;
+        cuda::argmax(sequence().logits, cfg_.vocab, arg_, stream_.value);
+        check(cudaMemcpyAsync(&result, arg_, sizeof(int), cudaMemcpyDeviceToHost, stream_.value));
+        sync();
+        return result;
+    }
+
+    void logits(std::vector<float>& out) override {
+        out.resize(cfg_.vocab);
+        check(cudaMemcpyAsync(out.data(), sequence().logits, out.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream_.value));
+        sync();
+    }
+
+    void reset() override {
+        auto& state = sequence();
+        state.position = 0;
+        if (state.index) state.index->reset();
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        for (auto& layer : state.layers) {
+            if (layer.conv) clear(layer.conv, size_t(linear_width()) * 3);
+            if (layer.recurrent) clear(layer.recurrent, size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim);
+            if (layer.ple_history) clear(layer.ple_history, size_t(q.ple_taps - 1) * q.ple_dilation * features());
+            // QSA appends each cache row before it can be read. The first token
+            // of each group also replaces the old index accumulator.
+        }
+        clear(state.logits, c.vocab);
+        host_hidden_.clear();
+        host_prefill_logits_.clear();
+    }
+
+    const std::vector<float>& hidden_dump() const override { return host_hidden_; }
+    const std::vector<float>& logits_dump() const override { return host_prefill_logits_; }
+    void sync() override { check(cudaStreamSynchronize(stream_.value)); }
+    size_t device_bytes_weights() const override { return weights_.bytes(); }
+    size_t device_bytes_state() const override { return state_.bytes(); }
+
+private:
+    const EngineOptions opt_;
+    CudaStorage weights_, state_;
+    CudaStream stream_;
+    uint8_t* file_ = nullptr;
+    std::unique_ptr<Qwen4NgramTable> ngrams_;
+    std::vector<int64_t> rows_;
+    std::vector<Layer> layers_;
+    std::vector<Sequence> sequences_;
+    int active_ = 0;
+
+    QMat embeddings_{}, lm_head_{};
+    Qwen4GatedResidualWeights final_mix_{};
+    Qwen4SparseConfig sparse_{};
+    Qwen4GatedResidualScratch mix_tmp_{};
+    Qwen4MoeScratch moe_tmp_{};
+    Qwen4LinearAttentionScratch linear_tmp_{};
+    Qwen4SparseScratch sparse_tmp_{};
+    Qwen4PleScratch ple_tmp_{};
+    float *residual_ = nullptr, *mixed_ = nullptr, *branch_ = nullptr, *injection_ = nullptr;
+    int *token_ = nullptr, *arg_ = nullptr;
+    std::vector<float> router_logits_, qsa_scores_, host_hidden_, host_logits_, host_prefill_logits_;
+    std::vector<int> qsa_order_, qsa_ids_;
+    std::vector<Qwen4ExpertRoute> routes_;
+
+    Sequence& sequence() { return sequences_[active_]; }
+    int features() const { return cfg_.hidden * cfg_.qwen4.streams; }
+    int linear_width() const { return 2 * cfg_.lin_k_heads * cfg_.lin_k_dim + cfg_.lin_v_heads * cfg_.lin_v_dim; }
+
+    template<class T> void clear(T* p, size_t count) {
+        if (count) check(cudaMemsetAsync(p, 0, count * sizeof(T), stream_.value));
+    }
+
+    void upload_weights(const ModelFile& model) {
+        std::ifstream input(model.bin_path, std::ios::binary);
+        if (!input) throw std::runtime_error("cannot open Qwen4 weights: " + model.bin_path);
+        file_ = weights_.alloc<uint8_t>(model.bin_size);
+        std::vector<char> chunk(32 << 20);
+        for (size_t offset = 0; offset < model.bin_size;) {
+            const size_t count = std::min<uint64_t>(chunk.size(), model.bin_size - offset);
+            if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
+            check(cudaMemcpy(file_ + offset, chunk.data(), count, cudaMemcpyHostToDevice));
+            offset += count;
+        }
+    }
+
+    QMat quant(const ModelFile& model, const std::string& name, int n, int k, int experts = 0) {
+        const auto& t = model.at(name);
+        const auto shape = experts ? std::vector<int64_t>{experts, n, k} : std::vector<int64_t>{n, k};
+        if (t.kind != Kind::Quant || t.shape != shape || t.meta8 ||
+            (t.group != 64 && t.group != 128) || k % t.group ||
+            (t.bits != 2 && t.bits != 3 && t.bits != 4 && t.bits != 5 && t.bits != 6 && t.bits != 8)) {
+            throw std::runtime_error("unexpected Qwen4 quant tensor: " + name);
+        }
+        const size_t rows = size_t(n) * std::max(1, experts);
+        if (t.nbytes_q != rows * (k / 32) * t.bits * sizeof(uint32_t) ||
+            t.nbytes_sm != rows * (k / t.group) * sizeof(__half2)) {
+            throw std::runtime_error("invalid Qwen4 quant tensor size: " + name);
+        }
+        return {reinterpret_cast<uint32_t*>(file_ + t.off_q), reinterpret_cast<__half2*>(file_ + t.off_sm),
+                n, k, t.bits, t.group == 128 ? 7 : 6};
+    }
+
+    float* dense(const ModelFile& model, const std::string& name, size_t count) {
+        const auto& t = model.at(name);
+        if (t.kind != Kind::F32 || t.nbytes != count * sizeof(float)) {
+            throw std::runtime_error("unexpected Qwen4 f32 tensor: " + name);
+        }
+        return reinterpret_cast<float*>(file_ + t.off);
+    }
+
+    DMat16 dense16(const ModelFile& model, const std::string& name, int n, int k) {
+        const auto& t = model.at(name);
+        if (t.kind != Kind::F16 || t.shape != std::vector<int64_t>{n, k} ||
+            t.nbytes != size_t(n) * k * sizeof(__half)) {
+            throw std::runtime_error("unexpected Qwen4 f16 matrix: " + name);
+        }
+        return {reinterpret_cast<__half*>(file_ + t.off), n, k};
+    }
+
+    float* transform(const ModelFile& model, const std::string& name, int n, bool log_decay = false) {
+        auto* p = dense(model, name, n);
+        transform_weights<<<(n + 255) / 256, 256, 0, stream_.value>>>(p, n, log_decay);
+        return p;
+    }
+
+    Qwen4GatedResidualWeights mixer(const ModelFile& model, const std::string& prefix, bool inject) {
+        const int f = features(), r = cfg_.qwen4.mix_rank;
+        return {transform(model, prefix + "hc_norm.weight", f),
+                quant(model, prefix + "input_mix_weight_down.weight", r, f),
+                quant(model, prefix + "input_mix_weight_up.weight", f, r),
+                inject ? dense(model, prefix + "block_inject_weight.weight", size_t(cfg_.qwen4.streams) * f) : nullptr};
+    }
+
+    void bind(const ModelFile& model) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden, f = features();
+        const std::string prefix = lm;
+        embeddings_ = quant(model, prefix + "embed_tokens.weight", c.vocab, h);
+        lm_head_ = quant(model, "lm_head.weight", c.vocab, h);
+        final_mix_ = mixer(model, prefix + "hyper_connection_mixer.", false);
+        for (int i = 0; i < c.n_layers; ++i) {
+            const std::string base = prefix + "layers." + std::to_string(i) + ".";
+            Layer layer;
+            layer.attn_mix = mixer(model, base + "attn_hyper_connection.", true);
+            layer.mlp_mix = mixer(model, base + "mlp_hyper_connection.", true);
+            const auto m = base + "mlp.";
+            layer.mlp = {dense(model, m + "gate.weight", size_t(q.experts) * h),
+                         dense(model, m + "shared_expert_gate.weight", h),
+                         quant(model, m + "experts.gate_up_proj", 2 * c.inter, h, q.experts),
+                         quant(model, m + "experts.down_proj", h, c.inter, q.experts),
+                         quant(model, m + "shared_expert.gate_proj.weight", q.shared_width, h),
+                         quant(model, m + "shared_expert.up_proj.weight", q.shared_width, h),
+                         quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width)};
+            layer.sparse = c.is_attn.at(i);
+            if (layer.sparse) {
+                const auto a = base + "self_attn.";
+                const int hd = c.head_dim, qwidth = c.n_heads * hd, kv = c.n_kv_heads * hd;
+                layer.qsa = {quant(model, a + "q_proj.weight", 2 * qwidth, h),
+                             quant(model, a + "k_proj.weight", kv, h),
+                             quant(model, a + "v_proj.weight", kv, h),
+                             quant(model, a + "indexer.index_qk_proj.weight", (q.index_heads + 1) * q.index_dim, h),
+                             quant(model, a + "o_proj.weight", h, qwidth),
+                             transform(model, a + "q_norm.weight", hd),
+                             transform(model, a + "k_norm.weight", hd),
+                             transform(model, a + "indexer.q_layernorm.weight", q.index_dim),
+                             transform(model, a + "indexer.k_layernorm.weight", q.index_dim)};
+            } else {
+                const auto a = base + "linear_attn.";
+                const int v = c.lin_v_heads * c.lin_v_dim;
+                layer.linear = {quant(model, a + "in_proj_qkv.weight", linear_width(), h),
+                                quant(model, a + "in_proj_z.weight", v, h),
+                                quant(model, a + "out_proj.weight", h, v),
+                                dense16(model, a + "in_proj_a.weight", c.lin_v_heads, h),
+                                dense16(model, a + "in_proj_b.weight", c.lin_v_heads, h),
+                                dense(model, a + "conv1d.weight", size_t(c.conv_k) * linear_width()),
+                                transform(model, a + "A_log", c.lin_v_heads, true),
+                                dense(model, a + "dt_bias", c.lin_v_heads),
+                                dense(model, a + "norm.weight", c.lin_v_dim)};
+            }
+            layer.ple = !q.ple_layers.empty() && q.ple_layers.front() == i;
+            if (layer.ple) {
+                const auto p = base + "ple.";
+                layer.ple_weights = {quant(model, p + "key_proj.weight", f, q.ple_width),
+                                     quant(model, p + "value_proj.weight", h, q.ple_width),
+                                     transform(model, p + "norm_key.weight", f),
+                                     transform(model, p + "norm_query.weight", f),
+                                     transform(model, p + "norm_conv.weight", f),
+                                     dense(model, p + "conv1d.weight", size_t(f) * q.ple_taps),
+                                     q.ple_taps, q.ple_dilation};
+            }
+            layers_.push_back(layer);
+        }
+    }
+
+    void allocate_workspaces() {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden, f = features(), v = c.lin_v_heads * c.lin_v_dim;
+        const int k = c.n_kv_heads * c.head_dim, a = c.n_heads * c.head_dim;
+        const int expert_width = std::max(c.inter, q.shared_width);
+        const int groups = opt_.max_ctx / q.index_group;
+        const int selected = int(std::min<int64_t>(opt_.max_ctx, int64_t(q.index_budget) + q.index_group - 1));
+        auto ff = [&](size_t n) { return state_.alloc<float>(n); };
+        residual_ = ff(f);
+        mixed_ = ff(h);
+        branch_ = ff(h);
+        injection_ = ff(q.streams);
+        token_ = state_.alloc<int>(1);
+        arg_ = state_.alloc<int>(1);
+        mix_tmp_ = {ff(f), ff(q.mix_rank), ff(f), ff(std::max(f, q.mix_rank) / 32)};
+        moe_tmp_ = {ff(q.experts + 1), ff(2 * expert_width), ff(expert_width), ff(h),
+                    ff(h / 32), ff(expert_width / 32)};
+        router_logits_.resize(q.experts + 1);
+        routes_.resize(q.topk);
+        linear_tmp_ = {ff(linear_width()), ff(linear_width()), ff(v), ff(c.lin_v_heads),
+                       ff(c.lin_v_heads), ff(v), ff(std::max(h, v) / 32)};
+        sparse_tmp_ = {ff(2 * a), ff(k), ff(k), ff((q.index_heads + 1) * q.index_dim),
+                       ff(a), ff(q.index_heads * q.index_dim), ff(groups), state_.alloc<int>(selected),
+                       ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
+        qsa_scores_.resize(groups);
+        qsa_order_.resize(groups);
+        qsa_ids_.resize(selected);
+
+        if (ngrams_) {
+            const int row = ngrams_->row_width();
+            auto* zero = state_.alloc<int>(1);
+            clear(zero, 1);
+            ple_tmp_ = {state_.alloc<uint32_t>(row / 4), state_.alloc<__half2>(row / 64), zero,
+                        ff(q.ple_width), ff(q.ple_width / 32), ff(f), ff(f), ff(f), ff(h), ff(f), ff(f)};
+        }
+    }
+
+    void allocate_sequence(Sequence& sequence) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int cap = opt_.max_ctx;
+        auto ff = [&](size_t n) { return state_.alloc<float>(n); };
+        sequence.logits = ff(c.vocab);
+        for (const auto& layer : layers_) {
+            LayerState state;
+            if (layer.sparse) {
+                const size_t count = size_t(cap) * c.n_kv_heads * c.head_dim;
+                state.qsa = {state_.alloc<__half>(count), state_.alloc<__half>(count),
+                             ff(size_t(cap / q.index_group) * q.index_dim), ff(q.index_dim), cap};
+            } else {
+                state.conv = ff(size_t(linear_width()) * 3);
+                state.recurrent = ff(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim);
+            }
+            if (layer.ple) state.ple_history = ff(size_t(q.ple_taps - 1) * q.ple_dilation * features());
+            sequence.layers.push_back(state);
+        }
+    }
+
+    void dump(const float* ptr, int width) {
+        if (!opt_.dump_hidden) return;
+        const size_t begin = host_hidden_.size();
+        host_hidden_.resize(begin + width);
+        check(cudaMemcpyAsync(host_hidden_.data() + begin, ptr, width * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream_.value));
+        sync();
+    }
+
+    void forward(int token, int pos, bool need_logits) {
+        auto& seq = sequence();
+        if (pos != seq.position || pos < 0 || pos >= opt_.max_ctx || token < 0 || token >= cfg_.vocab) {
+            throw std::out_of_range("Qwen4 token or non-contiguous position");
+        }
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const auto stream = stream_.value;
+        const int h = c.hidden;
+        host_hidden_.clear();
+        check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
+        embed(embeddings_, token_, residual_, stream);
+        for (int i = 1; i < q.streams; ++i) {
+            check(cudaMemcpyAsync(residual_ + i * h, residual_, h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        dump(residual_, features());
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& layer = layers_[i];
+            auto& cache = seq.layers[i];
+            if (layer.ple) {
+                seq.index->append(token, rows_);
+                qwen4_ple(layer.ple_weights, ple_tmp_, *ngrams_, rows_, residual_, cache.ple_history,
+                          q.streams, h, pos, c.eps, stream);
+            }
+            qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, q.streams, h, c.eps, stream);
+            if (layer.sparse) {
+                qwen4_sparse_attention(sparse_, layer.qsa, cache.qsa, sparse_tmp_, mixed_, branch_, pos,
+                                       qsa_scores_, qsa_order_, qsa_ids_, stream);
+            } else {
+                qwen4_linear_attention(layer.linear, linear_tmp_, mixed_, branch_, cache.conv, cache.recurrent,
+                                       c.lin_k_heads, c.lin_v_heads, c.eps, stream);
+            }
+            qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
+
+            qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, q.streams, h, c.eps, stream);
+            qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, q.normalize_topk, stream);
+            qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
+            dump(residual_, features());
+        }
+        if (need_logits) {
+            qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
+            dump(mixed_, h);
+            xsum32(mixed_, mix_tmp_.sums, h, stream);
+            gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+        }
+        ++seq.position;
+    }
+};
+
+} // namespace
+
+std::unique_ptr<Engine> make_cuda_qwen4_engine(const ModelFile& model, const EngineOptions& opt) {
+    return std::make_unique<CudaQwen4Engine>(model, opt);
+}
+
+} // namespace qv

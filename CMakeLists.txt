@@ -24,7 +24,7 @@ endif()
 
 set(QV_CUDA_FLAGS -O3 -lineinfo -Xptxas=-v -Wno-deprecated-gpu-targets)
 
-add_library(qv_core STATIC src/model/model_file.cpp)
+add_library(qv_core STATIC src/model/model_file.cpp src/model/qwen4_ngram.cpp)
 target_include_directories(qv_core PUBLIC include)
 
 # libwebp 1.5.0 decode-only subset (BSD-3, third_party/libwebp): WebP still + animated (first frame) decoding, plain C, no threads.
@@ -61,6 +61,9 @@ enable_testing()
 add_executable(test_model_inkling tests/test_model_inkling.cpp)
 target_link_libraries(test_model_inkling PRIVATE qv_core)
 add_test(NAME model_inkling COMMAND test_model_inkling)
+add_executable(test_qwen4_ngram tests/test_qwen4_ngram.cpp)
+target_link_libraries(test_qwen4_ngram PRIVATE qv_core)
+add_test(NAME qwen4_ngram COMMAND test_qwen4_ngram)
 set(QV_INKLING_TEST_MODEL "" CACHE STRING "optional converted Inkling .qv whose header is validated by ctest (model_inkling_file)")
 if(QV_INKLING_TEST_MODEL AND EXISTS "${QV_INKLING_TEST_MODEL}")
   add_test(NAME model_inkling_file COMMAND test_model_inkling ${QV_INKLING_TEST_MODEL})
@@ -83,7 +86,13 @@ add_library(qv_cuda STATIC
   src/backends/cuda/attention/attn_seq_tc.cu
   src/backends/cuda/inkling/ink_ops.cu
   src/backends/cuda/inkling/ink_prefill.cu
+  src/backends/cuda/qwen4/gated_residual.cu
+  src/backends/cuda/qwen4/moe.cu
+  src/backends/cuda/qwen4/ple.cu
+  src/backends/cuda/qwen4/linear_attention.cu
+  src/backends/cuda/qwen4/sparse_attention.cu
   src/runtime/cuda_inkling_engine.cu
+  src/runtime/cuda_qwen4_engine.cu
   src/runtime/cuda_engine.cu)
 target_include_directories(qv_cuda PUBLIC include)
 target_link_libraries(qv_cuda PUBLIC qv_core CUDA::cublas)

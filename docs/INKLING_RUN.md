@@ -38,3 +38,15 @@ The server tokenizer was checked against the Hugging Face `tokenizers` library o
 
 ## MTP speculative decoding (exact greedy, V100)
 `qv_ink --mtp-depth N --mtp-file inkling2-mini-mtp.qv` and `qv_server --mtp [--mtp-depth N] [--mtp-file PATH]` (temperature-0 requests; default sidecar `<model>-mtp.qv`, else the model stem without the quant suffix + `-mtp.qv`; depth defaults to 3 in the server). Output is identical to plain greedy (ids and logits, `test_ink_mtp`). Speed depends strongly on the text: 0.55x to 1.73x of plain over the measured matrix, about 1.25x on code at short context, and no gain on reasoning-style chat prose through the server (about 2.5 tokens per cycle). Full table, per-stage profile and caveats: docs/INKLING_MTP.md.
+
+## Server defaults added on p31 (2026-11-30)
+
+* `--mtp-max-ctx N` (default 65536, 0 = never): plain decode once the context exceeds N tokens. Tool-call turns under `--mtp-grammar` are exempt. Motivation: MTP was slower than plain at 85K and 258K (docs/LONG_CONTEXT.md); the switch itself is **not yet measured on the server** (pending a GPU window).
+* Inkling default sampling temperature is 1.0 (llama.cpp's 0.8 stays for other models); `--temp` or a client value overrides it.
+* Literal `<|...|>` special-token text inside Inkling message content is defused (zero-width space), so quoted docs cannot inject control tokens or trigger the "image placeholders" 400.
+* Tess-4.5-26B-A3B (Inkling-2-Mini fine-tune; only attention and unembed differ, experts/MTP/vision/tokenizer are byte-identical) converts with `convert_inkling.py --model <Tess dir> --profile q3a5`; the existing mtp/vision sidecars are reused. Quality of the q3a5 Tess file has not been evaluated.
+
+### Measured 2026-11-30 (single runs, V100, int4 KV)
+
+* MTP vs plain decode at a 102K-token prompt (Tess q3a5, 597 generated tokens in both runs): plain 93.2 tok/s (`--mtp-max-ctx 65536`) vs MTP 79.6 tok/s (`--mtp-max-ctx 0`), prefill 1362 tok/s in both.
+* Teacher-forced NLL, 2048-token windows at 0 / 8192 / 16384 of one repo text (24.5K tokens; `qv_ink_nll`, nats): Inkling q3a5 0.774 / 0.270 / 0.639, Tess q3a5 0.767 / 0.266 / 0.621. Standard error 0.02-0.04 per window, so single windows are within noise; the sign is the same in all three.

@@ -1541,7 +1541,11 @@ class CudaEngine final : public Engine {
 
 }  // namespace
 
+std::unique_ptr<Engine> make_cuda_qwen4_engine(const ModelFile&, const EngineOptions&);
+
 std::unique_ptr<Engine> make_cuda_engine(const ModelFile& mf, const EngineOptions& opt) {
+    if (mf.cfg.is_qwen4()) return make_cuda_qwen4_engine(mf, opt);
+    if (mf.cfg.arch == "qwen4_ngram") throw std::runtime_error("pass the Qwen4 model, not its n-gram sidecar");
     if (mf.cfg.is_inkling()) return make_cuda_inkling_engine(mf, opt);
     return std::make_unique<CudaEngine>(mf, opt);
 }
