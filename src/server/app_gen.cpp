@@ -63,6 +63,43 @@ struct Body {
     std::string str(const char* k, const std::string& d) const { auto* v = g(k); if (!v) return d; if (!v->is_string()) type_err(k, "string", *v); return v->as_string(); }
 };
 
+// Compare complete single-call rounds at the end of the history. Distinct
+// call IDs are expected, but each result must refer to its own call.
+bool repeated_tool_result(const Value& messages) {
+    const auto& history = messages.items();
+    if (history.size() < 4) return false;
+    auto read = [&](size_t i, std::string& name, std::string& arguments, std::string& output) {
+        const auto& assistant = history[i];
+        const auto& tool = history[i + 1];
+        const Value* role = assistant.find("role");
+        const Value* tool_role = tool.find("role");
+        const Value* calls = assistant.find("tool_calls");
+        if (!role || !role->is_string() || role->as_string() != "assistant" ||
+            !tool_role || !tool_role->is_string() || tool_role->as_string() != "tool" ||
+            !calls || !calls->is_array() || calls->size() != 1) return false;
+        const Value& call = calls->items()[0];
+        const Value* id = call.find("id");
+        const Value* result_id = tool.find("tool_call_id");
+        const Value* fn = call.find("function");
+        const Value* result = tool.find("content");
+        if (!id || !id->is_string() || id->as_string().empty() || !result_id ||
+            !result_id->is_string() || id->as_string() != result_id->as_string() ||
+            !fn || !fn->is_object() || !result || result->is_null()) return false;
+        const Value* fn_name = fn->find("name");
+        const Value* args = fn->find("arguments");
+        if (!fn_name || !fn_name->is_string() || !args) return false;
+        name = fn_name->as_string();
+        try { arguments = (args->is_string() ? jd::parse(args->as_string()) : *args).dump(); }
+        catch (const std::exception&) { return false; }
+        output = result->dump();
+        return true;
+    };
+    std::string name, args, output, last_name, last_args, last_output;
+    return read(history.size() - 4, name, args, output) &&
+           read(history.size() - 2, last_name, last_args, last_output) &&
+           name == last_name && args == last_args && output == last_output;
+}
+
 std::string valid_utf8(const std::string& s) {  // replace invalid sequences with U+FFFD (for token "text" fields)
     std::string o;
     for (size_t i = 0; i < s.size();) {
@@ -454,6 +491,15 @@ Task App::parse_task(const Value& body, Kind kind) {
                 if (e == "none") { ci.enable_thinking = false; ci.reasoning_effort.clear(); }
                 else if (!e.empty()) ci.reasoning_effort = e == "high" ? "xhigh" : e == "minimal" ? "low" : e;
             }
+        }
+        if (has_tools && tool_choice == "auto" && tok.token_id("<|content_thinking|>") >= 0 &&
+            repeated_tool_result(ci.messages)) {
+            Value reminder = Value::object();
+            reminder.set("role", "system");
+            reminder.set("content", "The last two identical tool calls returned identical results. "
+                                    "Use the existing result and advance the task. "
+                                    "Retry only when a new state or a transient error justifies it.");
+            ci.messages.push(std::move(reminder));
         }
         ci.kwargs = kwargs;
         ChatOutput co;

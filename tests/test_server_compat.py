@@ -1684,3 +1684,33 @@ def test_reasoning_budget_and_length_inside_reasoning():
         finally:
             s.stop()
     assert results[0] == results[1]
+
+
+def test_inkling_reminds_after_repeated_tool_result():
+    inkling = os.environ.get("QV_INKLING_TOKENIZER_DIR", os.path.join(os.path.dirname(os.path.dirname(TOKJSON)), "Inkling-2-Mini"))
+    tokenizer = os.path.join(inkling, "tokenizer.json")
+    template = os.path.join(inkling, "chat_template.jinja")
+    if not os.path.isfile(tokenizer) or not os.path.isfile(template):
+        pytest.skip("Inkling tokenizer and chat template are required")
+    s = Srv([QV_SERVER, "--backend", "mock", "--tokenizer", tokenizer, "--chat-template-file", template,
+             "--port", "@PORT@"], name="inkling-repeated-tool")
+    try:
+        tool = {"type": "function", "function": {"name": "read", "parameters": {
+            "type": "object", "properties": {"path": {"type": "string"}}}}}
+        def pair(call_id, path=".", result="(empty directory)"):
+            return [{"role": "assistant", "tool_calls": [{"id": call_id, "type": "function", "function": {
+                        "name": "read", "arguments": json.dumps({"path": path})}}]},
+                    {"role": "tool", "tool_call_id": call_id, "content": result}]
+        start = [{"role": "user", "content": "Build a game."}] + pair("call_1")
+        for history, choice, expected in [
+            (start, "auto", False),
+            (start + pair("call_2"), "auto", True),
+            (start + pair("call_2", path="./src"), "auto", False),
+            (start + pair("call_2", result="index.html"), "auto", False),
+            (start + pair("call_2"), "required", False),
+        ]:
+            status, _, reply = s.req("POST", "/apply-template", {"messages": history, "tools": [tool], "tool_choice": choice})
+            assert status == 200, reply
+            assert ("The last two identical tool calls" in reply["prompt"]) == expected
+    finally:
+        s.stop()
