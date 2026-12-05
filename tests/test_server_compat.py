@@ -1672,9 +1672,15 @@ def test_reasoning_budget_and_length_inside_reasoning():
         assert r["finish_reason"] == "length" and r["message"]["content"] == "" and r["message"]["reasoning_content"].startswith("alpha beta")
     finally:
         s.stop()
-    s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma delta", "--reasoning-budget", "6", "--reasoning-budget-message", "Time is up."), name="rbud")
-    try:
-        r = s.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}], "max_tokens": 40, "temperature": 0})[2]["choices"][0]["message"]
-        assert r["reasoning_content"].endswith("Time is up.") and r["content"].strip() != ""
-    finally:
-        s.stop()
+    results = []
+    for mode in ((), ("--mtp",)):
+        s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma delta", "--reasoning-budget", "6",
+                       "--reasoning-budget-message", "Time is up.", *mode), name="rbud")
+        try:
+            r = s.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "a"}],
+                                                     "max_tokens": 40, "temperature": 0})[2]["choices"][0]["message"]
+            assert r["reasoning_content"].endswith("Time is up.") and r["content"].strip() != ""
+            results.append(r)
+        finally:
+            s.stop()
+    assert results[0] == results[1]

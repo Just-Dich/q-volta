@@ -1121,15 +1121,29 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                         std::fprintf(stderr, "[qv_server] lazy grammar triggered inside mtp_gram at gen=%d (continuing MTP)\n", n);
                     }
                 }
+                // --reasoning-budget N: after N tokens inside the thinking block close it (optional message first), like llama-server's budget sampler
+                if (forced.empty() && !budget_hit && t.reasoning_budget > 0 && in_reasoning()) {
+                    if (++reason_toks >= t.reasoning_budget) {
+                        budget_hit = true;
+                        const bool ink = t.tool_fmt == ToolFormat::Inkling;
+                        const std::string tail = ink ? "<|end_message|><|message_model|><|content_text|>" : "\n" + t.think_end + "\n\n";
+                        auto ids = tok.encode((t.reasoning_budget_msg.empty() ? std::string() : (ink ? t.reasoning_budget_msg : "\n" + t.reasoning_budget_msg)) + tail, true);
+                        forced.assign(ids.begin(), ids.end());
+                    }
+                }
                 // ---- next token
                 if (use_chunk) {
                     if (la < lookahead.size()) { tk = lookahead[la++]; continue; }
                     if (mtp_cut && (int)cached_.size() >= mtp_cut) { use_chunk = false; lookahead.clear(); la = 0; }  // context passed --mtp-max-ctx: tk is the last lookahead token, not yet fed
                     else if (drain_la) { drain_la = false; use_chunk = false; lookahead.clear(); la = 0; }  // lookahead consumed: tk is its last token, not yet fed
                 }
-                if (use_chunk) {
+                if (use_chunk && forced.empty()) {
                     int room = std::min(mtp_chunk, n_ctx - (int)cached_.size());
                     if (budget >= 0) room = std::min(room, budget - n);
+                    // Once the budget is exhausted the next token can be forced.
+                    // Keep the engine from caching beyond that boundary.
+                    if (t.reasoning_budget > 0 && !budget_hit)
+                        room = std::min(room, t.reasoning_budget - reason_toks);
                     if (room >= 2) {
                         la_base_pos = cached_.size();
                         la_saved = gmask != nullptr && !mtp_gram && !multi_seq && eng->has_state_save();
@@ -1172,16 +1186,6 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     fa = fetch();
                 }
                 cached_.push_back(tk);
-                // --reasoning-budget N: after N tokens inside the thinking block close it (optional message first), like llama-server's budget sampler
-                if (forced.empty() && !budget_hit && t.reasoning_budget > 0 && in_reasoning()) {
-                    if (++reason_toks >= t.reasoning_budget) {
-                        budget_hit = true;
-                        const bool ink = t.tool_fmt == ToolFormat::Inkling;
-                        const std::string tail = ink ? "<|end_message|><|message_model|><|content_text|>" : "\n" + t.think_end + "\n\n";
-                        auto ids = tok.encode((t.reasoning_budget_msg.empty() ? std::string() : (ink ? t.reasoning_budget_msg : "\n" + t.reasoning_budget_msg)) + tail, true);
-                        forced.assign(ids.begin(), ids.end());
-                    }
-                }
                 if (forced.empty() && t.reasoning_end && t.reasoning_end->exchange(false)) {
                     // "skip reasoning": close the thinking block by feeding the end marker as if the model had written it
                     const std::string seen = r.content + pending;
