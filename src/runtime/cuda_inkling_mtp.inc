@@ -27,6 +27,8 @@ Q8Buf q8xv_, q8mv_, q8actv_, q8ov_;
 // draft scratch
 float *xb_, *dq_, *dk_, *dv_, *dqs_, *dy_, *dgate_, *dup_, *dxn_, *dbase_, *dbias_, *dxcat_, *dctx_, *mkstate_, *f_rnn_, *zeros_rl_, *dpart_, *asv_, *blk_scratch_;
 int* asi_;
+float* verify_argmax_values_;
+int* verify_argmax_ids_;
 __half *dktail_, *dvtail_, *dkc_[3], *dvc_[3];
 Q8Buf dq8x_, dq8o_, dq8a_, dq8lat_;
 float* featT_ = nullptr;  // prefill: [Tp_][4][H]
@@ -138,6 +140,8 @@ void alloc_mtp() {
     dxn_ = dalloc<float>(RR * H); dbase_ = dalloc<float>((size_t)RR * N); dbias_ = dalloc<float>(N); dxcat_ = dalloc<float>(RR * 2 * H);
     dctx_ = dalloc<float>(RR * 768); mkstate_ = dalloc<float>(256); f_rnn_ = dalloc<float>(H); zeros_rl_ = dalloc<float>((size_t)RR * 24 * 1024);
     dpart_ = dalloc<float>((size_t)RR * ik::NKV * std::max(NSPLIT_L, NSPLIT_G) * 3 * ik::PART_STRIDE);
+    verify_argmax_values_ = dalloc<float>(RR * argmax_batch_partials);
+    verify_argmax_ids_ = dalloc<int>(RR * argmax_batch_partials);
     asv_ = dalloc<float>(256); asi_ = dalloc<int>(256); blk_scratch_ = dalloc<float>(RR * H);
     dktail_ = dalloc<__half>((size_t)ik::NKV * RR * ik::HD); dvtail_ = dalloc<__half>((size_t)ik::NKV * RR * ik::HD);
     for (int i = 0; i < 3; ++i) {
@@ -196,7 +200,7 @@ static ik::GD gdh_rows(const DMat16& W, const float* x, long xfs, float* y, long
 }
 
 // ---- verify: R rows through all 48 applications, row r == plain decode step at position *vpos + r
-void verify_forward(int R) {
+void verify_forward(int R, bool greedy = true) {
     cudaStream_t s = stream_;
     const int H = ik::H;
     ik::embed_norm(embed_, vtok_, embed_norm_, hv_, blocksv_, s, R);
@@ -223,7 +227,10 @@ void verify_forward(int R) {
     const int N = unembed_.N;
     gemv_q8_multi(unembed_, Q8Vec(q8xv_), nt, logitsv_, nullptr, s);
     ik::softcap_inplace(logitsv_, R * N, cfg_.ink.final_logit_softcap, s);
-    for (int r = 0; r < R; ++r) argmax_advance(logitsv_ + (size_t)r * N, cfg_.ink.unpadded_vocab, vy_ + r, nullptr, nullptr, s);
+    if (greedy) {
+        argmax_batch(logitsv_, cfg_.ink.unpadded_vocab, N, R, verify_argmax_values_,
+                     verify_argmax_ids_, vy_, s);
+    }
 }
 
 void run_app_v(const App& A, int R) {
@@ -398,12 +405,19 @@ void draft_block(int nsteps = RR - 1) {  // nsteps = number of drafts needed (R 
         n.S = 1; n.T = RR; n.Tg = RR; n.in[0] = xb_; n.nw[0] = mtp_norm_; n.xn_out = dxn_; n.q8 = dq8x_;
         ik::norm_q8(n, s);
     }
-    gemv_q8_multi(unembed_, Q8Vec(dq8x_), 8, dbase_, nullptr, s);
-    ik::mk_inputs(dxn_, f_rnn_, dxcat_, RR - 1, s);
+    if (nsteps <= 3) {
+        // Row zero is the anchor. Only the draft rows need vocabulary logits.
+        const Q8Vec draft_rows{dq8x_.q + H / 4, dq8x_.d + ik::HC,
+                               dq8x_.sum + ik::HC, dq8x_.qsum + ik::HC};
+        gemv_q8_multi(unembed_, draft_rows, nsteps, dbase_ + N, nullptr, s);
+    } else {
+        gemv_q8_multi(unembed_, Q8Vec(dq8x_), RR, dbase_, nullptr, s);
+    }
+    ik::mk_inputs(dxn_, f_rnn_, dxcat_, nsteps, s);
     {
         ik::GDs G;
-        G.d[G.n++] = gdh_rows(DMat16{rnn_wb_, 768, 4608}, dxcat_, 2 * H, dctx_, 768, RR - 1);
-        ik::mgemv_rows(G, 5, RR - 1, s);
+        G.d[G.n++] = gdh_rows(DMat16{rnn_wb_, 768, 4608}, dxcat_, 2 * H, dctx_, 768, nsteps);
+        ik::mgemv_rows(G, 5, nsteps, s);
     }
     for (int j = 0; j < nsteps; ++j) {
         ik::mk_step(w1_, rnn_wa_, dctx_ + (size_t)j * 768, rnn_bias_, j == 0 ? vst_ : vtok_ + j, mkstate_, dq8lat_, j == 0, s);
@@ -491,7 +505,7 @@ void sp_cycleA(int R, float margin, bool sampled) {
     draft_block(R - 1);
     dsp_on_ = false;
     QV_CUDA_CHECK(cudaMemcpyAsync(vtok_, vst_, 4, cudaMemcpyDeviceToDevice, s));
-    verify_forward(R);
+    verify_forward(R, false);
     if (margin >= 0.0f) sp_extract_async(logitsv_, R, margin);
     QV_CUDA_CHECK(cudaMemcpyAsync(h_svtok_, vtok_, R * sizeof(int), cudaMemcpyDeviceToHost, s));
     if (sampled) {
@@ -572,7 +586,10 @@ void mtp_decode_spec(int first, int start_pos, int n, const SpecSamplingParams& 
     ik::DraftSampleParams dp;
     dp.temperature = sp.temperature; dp.top_k = sp.top_k; dp.top_p = sp.top_p; dp.min_p = sp.min_p; dp.min_keep = sp.min_keep; dp.max_extract = SP_MAXC;
     dp.margin = (sp.min_p > 0.0f && sp.min_keep <= 1) ? std::max(3.5f, -std::log(sp.min_p) + 0.1f) : std::min(9.0f, std::max(4.0f, 7.5f * sp.temperature));
-    if (start_pos + n + RR > opt_.max_ctx) throw std::runtime_error("context overflow");
+    // The target verifier writes only its requested rows. Future drafter rows
+    // use temporary K/V, so they do not consume positions in the context cache.
+    if (start_pos < 0 || start_pos > opt_.max_ctx || n < 0 || n > opt_.max_ctx - start_pos)
+        throw std::runtime_error("context overflow");
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     std::mt19937_64 rng(sp.seed);
@@ -587,7 +604,7 @@ void mtp_decode_spec(int first, int start_pos, int n, const SpecSamplingParams& 
         if (R == 0) {
             // plain step sampled on the host from GPU-extracted candidates (state equals plain decode: all but the last output processed)
             const auto tp0 = clk::now();
-            mtp_plain_step(cur, p);
+            step(cur, p);
             if (margin >= 0.0f) {
                 sp_extract_async(logits_, 1, margin);
                 QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -692,15 +709,6 @@ void mtp_decode_spec(int first, int start_pos, int n, const SpecSamplingParams& 
     QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-// plain steps for the tail (and for tests): same state as the speculative path (features -> drafter context)
-void mtp_plain_step(int token, int pos) {
-    int tp[2] = {token, pos};
-    QV_CUDA_CHECK(cudaMemcpyAsync(d_tok_, tp, 8, cudaMemcpyHostToDevice, stream_));
-    QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    forward();
-    mtp_ingest(featv_, 1, 0, d_pos_, nullptr, nullptr);
-}
-
 // requested tokens: out[i] = i-th successor of `first` (token at start_pos, not yet in the cache). Exactly n tokens; the state afterwards equals
 // plain decode_greedy's (all but the last output processed).
 void mtp_decode(int first, int start_pos, int n, std::vector<int>& out) {
@@ -708,7 +716,7 @@ void mtp_decode(int first, int start_pos, int n, std::vector<int>& out) {
     const int Rv = Rmax <= 2 ? 2 : Rmax == 3 ? 3 : Rmax <= 4 ? 4 : 8;
     int st[8] = {first, start_pos, 0, 0, 0, 0, 0, 0};
     if (std::getenv("QV_MTP_PROF")) { mtp_profile(); std::exit(0); }
-    if (start_pos + n + RR > opt_.max_ctx) throw std::runtime_error("context overflow");
+
     QV_CUDA_CHECK(cudaMemcpyAsync(vst_, st, sizeof st, cudaMemcpyHostToDevice, stream_));
     if (!g_mtp_[Rv]) g_mtp_[Rv] = mtp_capture(Rv);
     int done = 0;
@@ -730,7 +738,7 @@ void mtp_decode(int first, int start_pos, int n, std::vector<int>& out) {
     t0 = std::chrono::steady_clock::now();
     if (done == 0) { tok = first; pos = start_pos; }
     while (done < n) {
-        mtp_plain_step(tok, pos);
+        step(tok, pos);
         argmax_advance(logits_, cfg_.ink.unpadded_vocab, d_arg_, nullptr, nullptr, stream_);
         int r;
         QV_CUDA_CHECK(cudaMemcpyAsync(&r, d_arg_, 4, cudaMemcpyDeviceToHost, stream_));

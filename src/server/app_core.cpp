@@ -882,7 +882,7 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
                         if (!alt.empty() && ex(alt)) eo.mtp_file = alt;
                         else throw std::runtime_error("--mtp: MTP sidecar not found (tried " + base + "-mtp.qv" + (alt.empty() ? "" : " and " + alt) + "); pass --mtp-file PATH");
                     }
-                    mtp_chunk = 32;
+                    if (!std::getenv("QV_MTP_CHUNK")) mtp_chunk = 32;
                     if (eo.mtp_depth == 1) eo.mtp_depth = 3;
                 }
                 if (backend == "cpu") {
