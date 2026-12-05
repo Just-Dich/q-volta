@@ -11,6 +11,11 @@ void silu_mul(const float* g, const float* u, float* out, float* xs32, int n, cu
 void argmax(const float* x, int n, int* out, cudaStream_t s);
 void argmax_advance(const float* x, int n, int* tok, int* pos, int* gen, cudaStream_t s);
 
+// Each partial buffer holds argmax_batch_partials entries per row.
+constexpr int argmax_batch_partials = 240;
+void argmax_batch(const float* x, int n, int stride, int rows, float* partial_values,
+                  int* partial_ids, int* out, cudaStream_t stream);
+
 struct CandMeta {
     float mx;
     float sum_exp;

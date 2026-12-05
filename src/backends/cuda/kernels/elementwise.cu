@@ -117,7 +117,7 @@ __global__ void argmax_kernel(const float* __restrict__ x, int n, int* __restric
 
 // Greedy feedback for graph decode: tok = argmax(logits); gen[pos] = tok; pos += 1.
 // Two stages: ARG_BLOCKS blocks reduce slices to (value, index) partials; one block finishes + feeds back.
-constexpr int ARG_BLOCKS = 240;
+constexpr int ARG_BLOCKS = argmax_batch_partials;
 
 __device__ __forceinline__ void argmax_merge(float& best, int& bi, float ov, int oi) {
     if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
@@ -149,12 +149,15 @@ __global__ void argmax_partial_kernel(const float* __restrict__ x, int n, float*
 }
 
 __global__ void argmax_final_kernel(const float* pv, const int* pi, int m, int* tok, int* pos, int* gen) {
+    const int row = blockIdx.y;
+    pv += size_t(row) * m;
+    pi += size_t(row) * m;
     float best = -INFINITY;
     int bi = 0x7fffffff;
     for (int i = threadIdx.x; i < m; i += blockDim.x) argmax_merge(best, bi, pv[i], pi[i]);
     block_argmax(best, bi);
     if (threadIdx.x == 0) {
-        *tok = bi;
+        tok[row] = bi;
         if (pos) {
             int p = *pos;
             gen[p] = bi;
@@ -177,9 +180,9 @@ void argmax_advance(const float* x, int n, int* tok, int* pos, int* gen, cudaStr
 
 void argmax(const float* x, int n, int* out, cudaStream_t s) { argmax_advance(x, n, out, nullptr, nullptr, s); }
 
-__global__ void argmax_partial_batch_kernel(const float* __restrict__ x, int n, float* pv, int* pi) {
+__global__ void argmax_partial_batch_kernel(const float* __restrict__ x, int n, int stride, float* pv, int* pi) {
     const int row = blockIdx.y;
-    const float* xr = x + (size_t)row * n;
+    const float* xr = x + (size_t)row * stride;
     float* pvr = pv + (size_t)row * ARG_BLOCKS;
     int* pir = pi + (size_t)row * ARG_BLOCKS;
     float best = -INFINITY;
@@ -187,6 +190,14 @@ __global__ void argmax_partial_batch_kernel(const float* __restrict__ x, int n, 
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) argmax_merge(best, bi, xr[i], i);
     block_argmax(best, bi);
     if (threadIdx.x == 0) { pvr[blockIdx.x] = best; pir[blockIdx.x] = bi; }
+}
+
+void argmax_batch(const float* x, int n, int stride, int rows, float* partial_values,
+                  int* partial_ids, int* out, cudaStream_t stream) {
+    argmax_partial_batch_kernel<<<dim3(ARG_BLOCKS, rows), 256, 0, stream>>>(
+        x, n, stride, partial_values, partial_ids);
+    argmax_final_kernel<<<dim3(1, rows), 256, 0, stream>>>(
+        partial_values, partial_ids, ARG_BLOCKS, out, nullptr, nullptr);
 }
 
 __global__ void cand_max_final_batch_kernel(const float* pv, const int* pi, int m, CandMeta* meta) {
@@ -287,7 +298,7 @@ void extract_top_candidates_batch(const float* x, int n, int n_rows, float margi
         QV_CUDA_CHECK(cudaMalloc(&g_pi_b, (size_t)n_rows * ARG_BLOCKS * sizeof(int)));
         g_batch_cap = n_rows;
     }
-    argmax_partial_batch_kernel<<<dim3(ARG_BLOCKS, n_rows), 256, 0, s>>>(x, n, g_pv_b, g_pi_b);
+    argmax_partial_batch_kernel<<<dim3(ARG_BLOCKS, n_rows), 256, 0, s>>>(x, n, n, g_pv_b, g_pi_b);
     cand_max_final_batch_kernel<<<dim3(1, n_rows), 256, 0, s>>>(g_pv_b, g_pi_b, ARG_BLOCKS, meta);
     extract_cand_batch_kernel<<<dim3(ARG_BLOCKS, n_rows), 256, 0, s>>>(x, n, margin, max_cand, cand_id, cand_val, meta, g_pv_b);
     sum_exp_final_batch_kernel<<<dim3(1, n_rows), 1, 0, s>>>(g_pv_b, ARG_BLOCKS, meta);

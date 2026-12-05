@@ -151,17 +151,17 @@ class InklingEngine final : public Engine {
     }
 
     void decode_greedy(int first, int start_pos, int n, std::vector<int>& out, bool use_graph) override {
-        if (start_pos + n > opt_.max_ctx) throw std::runtime_error("context overflow");
+        if (start_pos < 0 || start_pos > opt_.max_ctx || n < 0 || n > opt_.max_ctx - start_pos)
+            throw std::runtime_error("context overflow");
+        if (mtp_ && opt_.mtp) {
+            mtp_decode(first, start_pos, n, out);
+            return;
+        }
         if (tp_n_ == TP_SLOTS) { QV_CUDA_CHECK(cudaStreamSynchronize(stream_)); tp_n_ = 0; }
         int* tp = h_tp_ + 2 * tp_n_++;
         tp[0] = first;
         tp[1] = start_pos;
         QV_CUDA_CHECK(cudaMemcpyAsync(d_tok_, tp, 2 * sizeof(int), cudaMemcpyHostToDevice, stream_));
-        if (mtp_ && opt_.mtp) {
-            QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
-            mtp_decode(first, start_pos, n, out);
-            return;
-        }
         if (use_graph && !g_dec_) g_dec_ = capture(true);
         for (int i = 0; i < n; ++i) {
             if (use_graph) {

@@ -83,6 +83,29 @@ int main(int argc, char** argv) {
         std::printf("greedy equality (T=0, %d tokens): ids %d logits %d\n", n, (int)(a == b), (int)(la == lb));
         if (!ok) ++fail;
     }
+    // The final context rows can be generated with MTP without reserving
+    // extra persistent KV rows for the drafter's temporary tail.
+    if (!prompt.empty()) {
+        const int n = 8;
+        const int pos = opt.max_ctx - n;
+        std::vector<int> prefix(pos);
+        for (int i = 0; i < pos; ++i) prefix[i] = prompt[i % prompt.size()];
+        auto prime = [&](bool mtp) {
+            eng->reset();
+            eng->set_mtp_enabled(mtp);
+            eng->prefill(prefix.data(), pos, 0);
+            return eng->argmax();
+        };
+        std::vector<int> plain, greedy, speculative;
+        eng->decode_greedy(prime(false), pos, n, plain, true);
+        eng->decode_greedy(prime(true), pos, n, greedy, true);
+        qv::SpecSamplingParams greedy_sampling;
+        greedy_sampling.temperature = 0;
+        eng->decode_speculative(prime(true), pos, n, greedy_sampling, speculative);
+        const bool ok = plain == greedy && plain == speculative;
+        std::printf("last %d context rows: greedy MTP and speculative IDs identical=%d\n", n, (int)ok);
+        if (!ok) ++fail;
+    }
     // 1a. constrained greedy (grammar path): masked argmax per token, equal to plain stepping with a host-side mask; state equality after the run
     {
         const int n = 30;

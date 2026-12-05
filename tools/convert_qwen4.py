@@ -42,7 +42,7 @@ def quantize(writer, name, tensor, bits, device):
     writer.add_quant(name, packed, metadata, bits, shape)
 
 
-def convert(checkpoint, output, expert_bits, dense_bits, device, open_shard=None, source=None):
+def convert(checkpoint, output, expert_bits, dense_bits, device, open_shard=None, source=None, mtp=False):
     if open_shard is None:
         open_shard = lambda name: open_local_shard(checkpoint, name)
     config = json.loads((checkpoint / "config.json").read_text())["text_config"]
@@ -52,13 +52,17 @@ def convert(checkpoint, output, expert_bits, dense_bits, device, open_shard=None
     weights = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     files = defaultdict(list)
     for name, shard in weights.items():
-        if name == "lm_head.weight" or (
+        is_text_weight = name == "lm_head.weight" or (
             name.startswith("model.language_model.") and ".ple_embedding." not in name
-        ):
+        )
+        selected = name.startswith("mtp.") if mtp else is_text_weight
+        if selected:
             files[shard].append(name)
     if "lm_head.weight" not in weights or "model.language_model.embed_tokens.weight" not in weights:
         raise ValueError("Qwen4 token embeddings or output head missing")
-    blobs, meta = qv_blobs.collect_hf_dir(str(checkpoint))
+    if mtp and "mtp.fc_hidden.weight" not in weights:
+        raise ValueError("Qwen4 MTP projection missing")
+    blobs, meta = (None, None) if mtp else qv_blobs.collect_hf_dir(str(checkpoint))
 
     def write_shards(writer, state, commit):
         start = state.get("next_shard", 0)
@@ -86,9 +90,10 @@ def convert(checkpoint, output, expert_bits, dense_bits, device, open_shard=None
             print(f"{shard}: {writer.off / 2**30:.2f} GiB written", flush=True)
 
     options = dict(expert_bits=expert_bits, dense_bits=dense_bits)
-    header = {**config, "arch": "qwen4_moe", "quant": options, "conversion_source": source}
+    arch = "qwen4_mtp" if mtp else "qwen4_moe"
+    header = {**config, "arch": arch, "quant": options, "conversion_source": source}
     if source is not None:
-        with ConversionOutput(output, dict(source=source, **options)) as result:
+        with ConversionOutput(output, dict(source=source, mtp=True, **options) if mtp else dict(source=source, **options)) as result:
             write_shards(result.writer, result.state, result.commit)
             result.publish(header, blobs, meta)
     else:
@@ -111,6 +116,7 @@ def main():
     parser.add_argument("--revision", help="Hub revision (resolved to a commit before conversion)")
     parser.add_argument("--stage-dir", type=Path, help="reuse a dedicated Hub download staging directory")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--mtp", action="store_true", help="convert the MTP weights into a separate container")
     parser.add_argument("--expert-bits", type=int, choices=sorted(qv.PLANES), default=3)
     parser.add_argument("--dense-bits", type=int, choices=sorted(qv.PLANES), default=4)
     parser.add_argument("--device", default="cuda")
@@ -118,9 +124,9 @@ def main():
     if args.repo:
         with stage_checkpoint(args.out, args.repo, args.revision, args.stage_dir) as (checkpoint, hub):
             convert(checkpoint, args.out, args.expert_bits, args.dense_bits, args.device,
-                    hub.open_shard, {"repo": hub.repo, "revision": hub.revision})
+                    hub.open_shard, {"repo": hub.repo, "revision": hub.revision}, mtp=args.mtp)
     else:
-        convert(args.checkpoint, args.out, args.expert_bits, args.dense_bits, args.device)
+        convert(args.checkpoint, args.out, args.expert_bits, args.dense_bits, args.device, mtp=args.mtp)
 
 
 if __name__ == "__main__":

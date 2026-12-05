@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace qv::cuda {
@@ -28,6 +29,14 @@ __global__ void scaled_add(float* output, const float* input, float scale, int w
     if (i < width) {
         output[i] += input[i] * scale;
     }
+}
+
+GemvCfg expert_gemv_cfg(const QMat& w) {
+    static const char* override_cfg = std::getenv("QV_GEMV_CFG");
+    if (override_cfg || w.K > 2048) return gemv_default_cfg(w);
+    // Each warp covers 1024 input elements. Extra warps in the default
+    // kernel contribute only zero for these expert matrix widths.
+    return {4, w.K <= 1024 ? 1 : 2};
 }
 
 QMat expert_at(QMat first, int index) {
@@ -99,20 +108,25 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
 
     xsum32(input, tmp.input_sums, hidden, stream);
     QV_CUDA_CHECK(cudaMemsetAsync(output, 0, size_t(hidden) * sizeof(float), stream));
+    const auto gate_cfg = expert_gemv_cfg(w.expert_gate_up);
+    const auto down_cfg = expert_gemv_cfg(w.expert_down);
     for (const auto& route : routes) {
         const QMat gate_up = expert_at(w.expert_gate_up, route.expert);
         const QMat down = expert_at(w.expert_down, route.expert);
-        gemv_q(gate_up, input, tmp.input_sums, tmp.gate_up, nullptr, stream);
+        gemv_q(gate_up, input, tmp.input_sums, tmp.gate_up, nullptr, stream, gate_cfg);
         silu_mul(tmp.gate_up, tmp.gate_up + down.K, tmp.activated, tmp.act_sums, down.K, stream);
-        gemv_q(down, tmp.activated, tmp.act_sums, tmp.down, nullptr, stream);
+        gemv_q(down, tmp.activated, tmp.act_sums, tmp.down, nullptr, stream, down_cfg);
         scaled_add<<<blocks, threads, 0, stream>>>(output, tmp.down, route.weight, hidden);
     }
 
     const int shared_width = w.shared_down_proj.K;
-    gemv_q(w.shared_gate_proj, input, tmp.input_sums, tmp.gate_up, nullptr, stream);
-    gemv_q(w.shared_up_proj, input, tmp.input_sums, tmp.gate_up + shared_width, nullptr, stream);
+    gemv_q(w.shared_gate_proj, input, tmp.input_sums, tmp.gate_up, nullptr, stream,
+           expert_gemv_cfg(w.shared_gate_proj));
+    gemv_q(w.shared_up_proj, input, tmp.input_sums, tmp.gate_up + shared_width, nullptr, stream,
+           expert_gemv_cfg(w.shared_up_proj));
     silu_mul(tmp.gate_up, tmp.gate_up + shared_width, tmp.activated, tmp.act_sums, shared_width, stream);
-    gemv_q(w.shared_down_proj, tmp.activated, tmp.act_sums, tmp.down, nullptr, stream);
+    gemv_q(w.shared_down_proj, tmp.activated, tmp.act_sums, tmp.down, nullptr, stream,
+           expert_gemv_cfg(w.shared_down_proj));
     const float scale = 1.0f / (1.0f + std::exp(-host_logits.back()));
     scaled_add<<<blocks, threads, 0, stream>>>(output, tmp.down, scale, hidden);
 }
