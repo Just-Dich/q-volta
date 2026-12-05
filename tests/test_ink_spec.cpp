@@ -83,6 +83,32 @@ int main(int argc, char** argv) {
         std::printf("greedy equality (T=0, %d tokens): ids %d logits %d\n", n, (int)(a == b), (int)(la == lb));
         if (!ok) ++fail;
     }
+    // Greedy MTP can alternate between plain steps and verification. The
+    // generated IDs and model state must match ordinary decode across chunks.
+    {
+        const int n = 160;
+        auto run = [&](bool mtp, std::vector<int>& ids, std::vector<float>& logits) {
+            eng->reset();
+            eng->set_mtp_enabled(mtp);
+            eng->prefill(prompt.data(), L, 0);
+            int next = eng->argmax();
+            for (int offset = 0; offset < n; offset += 32) {
+                std::vector<int> chunk;
+                eng->decode_greedy(next, L + offset, 32, chunk, true);
+                next = chunk.back();
+                ids.insert(ids.end(), chunk.begin(), chunk.end());
+            }
+            eng->step(next, L + n);
+            eng->logits(logits);
+        };
+        std::vector<int> plain, mtp;
+        std::vector<float> plain_logits, mtp_logits;
+        run(false, plain, plain_logits);
+        run(true, mtp, mtp_logits);
+        const bool ok = plain == mtp && plain_logits == mtp_logits;
+        std::printf("chunked greedy MTP (%d tokens): ids and logits identical=%d\n", n, (int)ok);
+        if (!ok) ++fail;
+    }
     // The final context rows can be generated with MTP without reserving
     // extra persistent KV rows for the drafter's temporary tail.
     if (!prompt.empty()) {

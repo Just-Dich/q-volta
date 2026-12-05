@@ -709,46 +709,85 @@ void mtp_decode_spec(int first, int start_pos, int n, const SpecSamplingParams& 
     QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
 }
 
-// requested tokens: out[i] = i-th successor of `first` (token at start_pos, not yet in the cache). Exactly n tokens; the state afterwards equals
-// plain decode_greedy's (all but the last output processed).
+// Greedy verification and sampled MTP have different acceptance rates.
+struct GreedyMtpTiming {
+    double plain_ms = 0, verify_ms = 0;
+    int plain_samples = 0, rounds = 0, verified = 0, cooldown = 0, retry_after = 8;
+} greedy_mtp_;
+
+// Emit n successors of the uncached anchor. The last output remains uncached,
+// just as in ordinary greedy decode.
 void mtp_decode(int first, int start_pos, int n, std::vector<int>& out) {
     const int Rmax = std::min(8, std::max(2, opt_.mtp_depth + 1));
-    const int Rv = Rmax <= 2 ? 2 : Rmax == 3 ? 3 : Rmax <= 4 ? 4 : 8;
-    int st[8] = {first, start_pos, 0, 0, 0, 0, 0, 0};
+    const int R = Rmax <= 2 ? 2 : Rmax == 3 ? 3 : Rmax <= 4 ? 4 : 8;
+    static const char* setting = std::getenv("QV_INK_GREEDY_ADAPT");
+    const bool adaptive = !setting || std::strcmp(setting, "0") != 0;
     if (std::getenv("QV_MTP_PROF")) { mtp_profile(); std::exit(0); }
+    using clock = std::chrono::steady_clock;
+    auto elapsed = [](clock::time_point start) {
+        return std::chrono::duration<double, std::milli>(clock::now() - start).count();
+    };
 
-    QV_CUDA_CHECK(cudaMemcpyAsync(vst_, st, sizeof st, cudaMemcpyHostToDevice, stream_));
-    if (!g_mtp_[Rv]) g_mtp_[Rv] = mtp_capture(Rv);
-    int done = 0;
-    auto t0 = std::chrono::steady_clock::now();
-    while (n - done >= Rv) {
-        QV_CUDA_CHECK(cudaGraphLaunch(g_mtp_[Rv], stream_));
-        QV_CUDA_CHECK(cudaMemcpyAsync(st, vst_, sizeof st, cudaMemcpyDeviceToHost, stream_));
-        QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        done = st[3];
-        mstats_.cycles += 1; mstats_.drafted += Rv - 1;
-    }
-    mstats_.verify_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    auto& timing = greedy_mtp_;
     out.resize(n);
-    if (done > 0) QV_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_gen_, done * 4, cudaMemcpyDeviceToHost, stream_));
-    QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
-    mstats_.accepted += st[5];
-    // tail: plain steps from the current anchor
-    int tok = st[0], pos = st[1];
-    t0 = std::chrono::steady_clock::now();
-    if (done == 0) { tok = first; pos = start_pos; }
+    int done = 0, token = first;
     while (done < n) {
-        step(tok, pos);
-        argmax_advance(logits_, cfg_.ink.unpadded_vocab, d_arg_, nullptr, nullptr, stream_);
-        int r;
-        QV_CUDA_CHECK(cudaMemcpyAsync(&r, d_arg_, 4, cudaMemcpyDeviceToHost, stream_));
+        const bool measure_plain = adaptive && (timing.plain_samples < 2 || timing.cooldown > 0);
+        if (n - done < R || measure_plain) {
+            const bool warm = g_fwd_ != nullptr;
+            const auto start = clock::now();
+            step(token, start_pos + done);
+            token = argmax();
+            const double ms = elapsed(start);
+            out[done++] = token;
+            ++mstats_.plain_steps;
+            mstats_.plain_ms += ms;
+            if (measure_plain && warm) {
+                timing.plain_ms = timing.plain_samples == 0 ? ms : 0.9 * timing.plain_ms + 0.1 * ms;
+                if (timing.plain_samples < 2) ++timing.plain_samples;
+            }
+            if (adaptive && timing.cooldown > 0) --timing.cooldown;
+            continue;
+        }
+
+        // The graph writes output at the cursor in st[3]. Copy each contiguous
+        // run before switching to plain steps, which write directly to out.
+        const int begin = done;
+        int st[8] = {token, start_pos + done, 0, done, 0, 0, 0, 0};
+        QV_CUDA_CHECK(cudaMemcpyAsync(vst_, st, sizeof st, cudaMemcpyHostToDevice, stream_));
+        if (!g_mtp_[R]) g_mtp_[R] = mtp_capture(R);
+        while (n - done >= R) {
+            const auto start = clock::now();
+            QV_CUDA_CHECK(cudaGraphLaunch(g_mtp_[R], stream_));
+            QV_CUDA_CHECK(cudaMemcpyAsync(st, vst_, sizeof st, cudaMemcpyDeviceToHost, stream_));
+            QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
+            const double ms = elapsed(start);
+            mstats_.verify_ms += ms;
+            ++mstats_.cycles;
+            mstats_.drafted += R - 1;
+            if (adaptive) {
+                timing.verify_ms += ms;
+                timing.verified += st[3] - done;
+            }
+            done = st[3];
+            if (adaptive && ++timing.rounds == 4) {
+                const bool slower = timing.verify_ms > 1.05 * timing.plain_ms * timing.verified;
+                timing.rounds = timing.verified = 0;
+                timing.verify_ms = 0;
+                if (slower) {
+                    timing.cooldown = timing.retry_after;
+                    timing.retry_after = std::min(64, 2 * timing.retry_after);
+                    break;
+                }
+                timing.retry_after = 8;
+            }
+        }
+        mstats_.accepted += st[5];
+        token = st[0];
+        QV_CUDA_CHECK(cudaMemcpyAsync(out.data() + begin, d_gen_ + begin,
+                                      (done - begin) * sizeof(int), cudaMemcpyDeviceToHost, stream_));
         QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
-        out[done++] = r;
-        tok = r;
-        ++pos;
-        mstats_.plain_steps += 1;
     }
-    mstats_.plain_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // QV_MTP_PROF=1: per-stage GPU time (each stage in its own CUDA graph, 50 replays; state contents irrelevant, nothing is committed)

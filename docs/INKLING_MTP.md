@@ -206,3 +206,25 @@ are greedy only.
   Tool-call requests no longer fall back to the plain host sampler after the lazy-grammar trigger (see PERFORMANCE.md for tok/s).
 * **Why 200 tok/s at T = 1 is not reached.** Verify at R = 4 is bandwidth-bound on the union of about 28-32 distinct experts (w13_u about 0.87 TB/s, about 4.4 MB per expert and application), so the MoE
   alone is about 8.7 ms and a cycle is about 17 ms; at 2.4-2.6 accepted tokens per cycle that is 140-150 tok/s at best, below the 200 target. The plain sampled step is about 7.7 ms (130 tok/s).
+
+## Adaptive greedy verification
+
+Greedy MTP measures ordinary decode on the current GPU and compares it with
+four rounds of draft verification. When verification is slower per committed
+token, it temporarily takes ordinary steps and keeps the drafter cache current.
+The first retry is after 8 plain tokens. The interval grows to at most 64 tokens
+after consecutive slow probes. Set `QV_INK_GREEDY_ADAPT=0` to keep verification
+at the configured depth. Sampled MTP has a separate policy.
+
+On a V100 with Inkling Q3A5 and int4 KV, `qv_ink` timed 192 greedy tokens
+after 24 warm-up tokens, with two runs per mode. Rates are in tokens/s.
+
+| Prompt | Depth | Plain | Fixed MTP | Adaptive MTP |
+| --- | ---: | ---: | ---: | ---: |
+| `p1_en` | 7 | 132.95 | 88.35 | 121.48 |
+| `p2_code` | 3 | 133.32 | 141.05 | 145.20 |
+| `p4_long4k` | 3 | 125.45 | 153.70 | 149.89 |
+| Repeated Python append statement | 7 | 128.69 | 243.90 | 245.26 |
+
+Output token IDs matched across modes. The adaptive policy can trade a small
+amount of throughput for a chance to discover changes in draft acceptance.

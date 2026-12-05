@@ -210,6 +210,7 @@ class InklingEngine final : public Engine {
         QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
     }
     void reset() override {
+        greedy_mtp_ = {};
         QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
         QV_CUDA_CHECK(cudaMemset(cst_k_, 0, 48 * 3 * 1024 * 4));
         QV_CUDA_CHECK(cudaMemset(cst_v_, 0, 48 * 3 * 1024 * 4));
