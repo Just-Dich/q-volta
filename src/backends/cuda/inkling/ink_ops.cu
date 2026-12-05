@@ -1784,6 +1784,13 @@ __global__ void k_accept(const int* vtok, const int* vy, int R, int* st, int* ge
     st[5] += n;
     hist[n] += 1;
 }
+__global__ void k_commit_logits(const float* verified, float* logits, int vocab, const int* n_commit) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < vocab) logits[i] = verified[size_t(*n_commit - 1) * vocab + i];
+}
+void commit_logits(const float* verified, float* logits, int vocab, const int* n_commit, cudaStream_t s) {
+    k_commit_logits<<<(vocab + 255) / 256, 256, 0, s>>>(verified, logits, vocab, n_commit);
+}
 __global__ void k_advance(int* st) { st[1] += st[2]; }
 void advance_pos(int* st, cudaStream_t s) { k_advance<<<1, 1, 0, s>>>(st); }
 void accept_rows(const int* vtok, const int* vy, int R, int* st, int* gen, int* nacc_hist, cudaStream_t s) {

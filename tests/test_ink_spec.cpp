@@ -109,6 +109,32 @@ int main(int argc, char** argv) {
         std::printf("chunked greedy MTP (%d tokens): ids and logits identical=%d\n", n, (int)ok);
         if (!ok) ++fail;
     }
+    // When the verifier supplies the last token, the active logits must
+    // represent the last committed row, including after a checkpoint restore.
+    {
+        const int n = 64;
+        eng->reset();
+        eng->set_mtp_enabled(true);
+        eng->prefill(prompt.data(), L, 0);
+        const int first = eng->argmax();
+        std::vector<int> ids;
+        eng->decode_greedy(first, L, n, ids, true);
+        std::vector<float> actual, restored, expected;
+        eng->logits(actual);
+        std::vector<uint8_t> checkpoint;
+        const bool saved = eng->save_checkpoint(checkpoint);
+        eng->step(ids.back(), L + n);
+        const bool loaded = saved && eng->restore_checkpoint(checkpoint);
+        eng->logits(restored);
+        eng->reset();
+        eng->set_mtp_enabled(false);
+        eng->prefill(prompt.data(), L, 0);
+        for (int j = 0; j < n; ++j) eng->step(j == 0 ? first : ids[j - 1], L + j);
+        eng->logits(expected);
+        const bool ok = loaded && actual == expected && restored == expected;
+        std::printf("committed greedy logits and checkpoint identical=%d\n", (int)ok);
+        if (!ok) ++fail;
+    }
     // The final context rows can be generated with MTP without reserving
     // extra persistent KV rows for the drafter's temporary tail.
     if (!prompt.empty()) {
@@ -183,6 +209,8 @@ int main(int argc, char** argv) {
             eng->mtp_stats(a0);
             eng->decode_speculative(first, L, n, g, ids);
             eng->mtp_stats(a1);
+            std::vector<float> committed;
+            eng->logits(committed);
             eng->step(ids.back(), L + n);
             std::vector<float> la;
             eng->logits(la);
@@ -190,11 +218,14 @@ int main(int argc, char** argv) {
             eng->set_mtp_enabled(false);
             eng->prefill(prompt.data(), L, 0);
             eng->step(first, L);
-            for (int j = 0; j < n; ++j) eng->step(ids[j], L + 1 + j);
+            for (int j = 0; j < n - 1; ++j) eng->step(ids[j], L + 1 + j);
+            std::vector<float> committed_ref;
+            eng->logits(committed_ref);
+            eng->step(ids.back(), L + n);
             std::vector<float> lb;
             eng->logits(lb);
-            const bool ok = (int)ids.size() == n && la == lb;
-            std::printf("replay seed %d: %d tokens, cycles %ld accepted %ld plain_steps %ld, next-step logits identical=%d\n", sd, (int)ids.size(), a1.cycles - a0.cycles,
+            const bool ok = (int)ids.size() == n && committed == committed_ref && la == lb;
+            std::printf("replay seed %d: %d tokens, cycles %ld accepted %ld plain_steps %ld, committed and next-step logits identical=%d\n", sd, (int)ids.size(), a1.cycles - a0.cycles,
                         a1.accepted - a0.accepted, a1.plain_steps - a0.plain_steps, (int)ok);
             if (!ok) ++bad;
         }

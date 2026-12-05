@@ -438,14 +438,7 @@ void mtp_cycle(int R) {
     QV_CUDA_CHECK(cudaMemcpyAsync(vtok_, vst_, 4, cudaMemcpyDeviceToDevice, s));
     verify_forward(R);
     ik::accept_rows(vtok_, vy_, R, vst_, d_gen_, nacc_hist_, s);
-    const int* nc = vst_ + 2;
-    ik::conv_commit_n(khist_, RR, cst_k_, 1024, 48, nc, s);
-    ik::conv_commit_n(vhist_, RR, cst_v_, 1024, 48, nc, s);
-    ik::conv_commit_n(hist_a_, RR, cst_a_, ik::H, 48, nc, s);
-    ik::conv_commit_n(hist_m_, RR, cst_m_, ik::H, 48, nc, s);
-    ik::ring_commit(lk_, lv_, ltk_, ltv_, RR, n_lslots_, RR, vst_ + 1, nc, s);
-    mtp_ingest(featv_, R, 0, vst_ + 1, nc, nc);
-    ik::advance_pos(vst_, s);
+    commit_verified_rows(R);
 }
 cudaGraphExec_t mtp_capture(int R) {
     QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
@@ -514,7 +507,7 @@ void sp_cycleA(int R, float margin, bool sampled) {
         QV_CUDA_CHECK(cudaMemcpyAsync(h_dq_prob_, d_dq_prob_, (size_t)(R - 1) * 256 * sizeof(float), cudaMemcpyDeviceToHost, s));
     }
 }
-void sp_cycleB(int R) {
+void commit_verified_rows(int R) {
     cudaStream_t s = stream_;
     const int* nc = vst_ + 2;
     ik::conv_commit_n(khist_, RR, cst_k_, 1024, 48, nc, s);
@@ -523,6 +516,9 @@ void sp_cycleB(int R) {
     ik::conv_commit_n(hist_m_, RR, cst_m_, ik::H, 48, nc, s);
     ik::ring_commit(lk_, lv_, ltk_, ltv_, RR, n_lslots_, RR, vst_ + 1, nc, s);
     mtp_ingest(featv_, R, 0, vst_ + 1, nc, nc);
+    // Expose the distribution of the last committed token to argmax(),
+    // logits() and prompt checkpoint save, never a rejected verifier row.
+    ik::commit_logits(logitsv_, logits_, unembed_.N, nc, s);
     ik::advance_pos(vst_, s);
 }
 template <class F>
@@ -538,7 +534,7 @@ cudaGraphExec_t sp_capture(F fn) {
     return ge;
 }
 void sp_graphs(int R, float margin, bool sampled, const ik::DraftSampleParams& dp) {
-    if (!g_spB_[R]) g_spB_[R] = sp_capture([&] { sp_cycleB(R); });
+    if (!g_spB_[R]) g_spB_[R] = sp_capture([&] { commit_verified_rows(R); });
     if (!g_spA_[R] || spA_margin_[R] != margin || spA_sampled_[R] != sampled || (sampled && !(spA_dsp_[R] == dp))) {
         if (g_spA_[R]) cudaGraphExecDestroy(g_spA_[R]);
         dsp_ = dp;

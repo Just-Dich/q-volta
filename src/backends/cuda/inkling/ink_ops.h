@@ -223,6 +223,7 @@ struct DraftSampleParams {
 void draft_sample(const float* logits, int n, const DraftSampleParams& p, const unsigned long long* seed_ptr, int step, int* cand_id, float* cand_val, void* cand_meta,
                   int* q_id, float* q_prob, int* q_cnt, int* tok, cudaStream_t s);
 void accept_rows(const int* vtok, const int* vy, int R, int* st, int* gen, int* nacc_hist, cudaStream_t s);
+void commit_logits(const float* verified, float* logits, int vocab, const int* n_commit, cudaStream_t s);
 void advance_pos(int* st, cudaStream_t s);
 void embed_row(const float* x, float* dst, int n, cudaStream_t s);
 
