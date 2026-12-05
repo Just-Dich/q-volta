@@ -1702,7 +1702,14 @@ def test_inkling_reminds_after_repeated_tool_result():
                         "name": "read", "arguments": json.dumps({"path": path})}}]},
                     {"role": "tool", "tool_call_id": call_id, "content": result}]
         start = [{"role": "user", "content": "Build a game."}] + pair("call_1")
+        alternating = start + pair("call_2", path="./src") + pair("call_3")
+        three_steps = alternating[:3] + pair("call_2", path="./src") + pair("call_3", path="./test")
+        three_steps += pair("call_4") + pair("call_5", path="./src") + pair("call_6", path="./test")
         for history, choice, expected in [
+            (alternating, "auto", False),
+            (alternating + pair("call_4", path="./src"), "auto", True),
+            (alternating + pair("call_4", path="./src", result="index.html"), "auto", False),
+            (three_steps, "auto", True),
             (start, "auto", False),
             (start + pair("call_2"), "auto", True),
             (start + pair("call_2", path="./src"), "auto", False),
@@ -1711,6 +1718,6 @@ def test_inkling_reminds_after_repeated_tool_result():
         ]:
             status, _, reply = s.req("POST", "/apply-template", {"messages": history, "tools": [tool], "tool_choice": choice})
             assert status == 200, reply
-            assert ("The last two identical tool calls" in reply["prompt"]) == expected
+            assert ("The latest tool calls are repeating a sequence" in reply["prompt"]) == expected
     finally:
         s.stop()

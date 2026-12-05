@@ -65,10 +65,13 @@ struct Body {
 
 // Compare complete single-call rounds at the end of the history. Distinct
 // call IDs are expected, but each result must refer to its own call.
-bool repeated_tool_result(const Value& messages) {
+bool repeated_tool_cycle(const Value& messages) {
     const auto& history = messages.items();
-    if (history.size() < 4) return false;
-    auto read = [&](size_t i, std::string& name, std::string& arguments, std::string& output) {
+    struct Round {
+        std::string name, arguments, output;
+        bool operator==(const Round&) const = default;
+    };
+    auto read = [&](size_t i, Round& round) {
         const auto& assistant = history[i];
         const auto& tool = history[i + 1];
         const Value* role = assistant.find("role");
@@ -88,16 +91,24 @@ bool repeated_tool_result(const Value& messages) {
         const Value* fn_name = fn->find("name");
         const Value* args = fn->find("arguments");
         if (!fn_name || !fn_name->is_string() || !args) return false;
-        name = fn_name->as_string();
-        try { arguments = (args->is_string() ? jd::parse(args->as_string()) : *args).dump(); }
+        round.name = fn_name->as_string();
+        try { round.arguments = (args->is_string() ? jd::parse(args->as_string()) : *args).dump(); }
         catch (const std::exception&) { return false; }
-        output = result->dump();
+        round.output = result->dump();
         return true;
     };
-    std::string name, args, output, last_name, last_args, last_output;
-    return read(history.size() - 4, name, args, output) &&
-           read(history.size() - 2, last_name, last_args, last_output) &&
-           name == last_name && args == last_args && output == last_output;
+    constexpr size_t max_period = 3;
+    Round rounds[2 * max_period];
+    size_t count = 0;
+    for (; count < 2 * max_period && history.size() >= 2 * (count + 1); ++count) {
+        if (!read(history.size() - 2 * (count + 1), rounds[count])) break;
+        // Acknowledge only complete repetitions of the most recent cycle.
+        if (count % 2 == 1) {
+            const size_t period = (count + 1) / 2;
+            if (std::equal(rounds, rounds + period, rounds + period)) return true;
+        }
+    }
+    return false;
 }
 
 std::string valid_utf8(const std::string& s) {  // replace invalid sequences with U+FFFD (for token "text" fields)
@@ -493,11 +504,11 @@ Task App::parse_task(const Value& body, Kind kind) {
             }
         }
         if (has_tools && tool_choice == "auto" && tok.token_id("<|content_thinking|>") >= 0 &&
-            repeated_tool_result(ci.messages)) {
+            repeated_tool_cycle(ci.messages)) {
             Value reminder = Value::object();
             reminder.set("role", "system");
-            reminder.set("content", "The last two identical tool calls returned identical results. "
-                                    "Use the existing result and advance the task. "
+            reminder.set("content", "The latest tool calls are repeating a sequence with identical results. "
+                                    "Use the results already available and advance the task with a different approach. "
                                     "Retry only when a new state or a transient error justifies it.");
             ci.messages.push(std::move(reminder));
         }
