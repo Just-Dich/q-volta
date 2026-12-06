@@ -1321,6 +1321,16 @@ def test_models_preset_routing(tmp_path):
         by_id = {d["id"]: d for d in s.req("GET", "/v1/models")[2]["data"]}
         assert by_id["m1"]["status"]["value"] == "unloaded" and by_id["m2"]["status"]["value"] == "loaded"
 
+        assert s.req("GET", "/props")[2]["role"] == "router"
+        assert s.req("GET", "/props?model=m2&autoload=false")[2]["model_alias"] == "m2"
+        assert s.req("GET", "/props?model=m1&autoload=false")[0] == 503
+        status, _, events = s.req("GET", "/models/sse", raw=True)
+        assert status == 200
+        states = {e["model"]: e["data"]["status"] for e in (
+            json.loads(line[6:]) for line in events.decode().splitlines() if line.startswith("data: ")
+        )}
+        assert states == {"m1": "unloaded", "m2": "loaded"}
+
         assert s.req("POST", "/v1/chat/completions", {"model": "nope", "messages": [{"role": "user", "content": "hi"}]})[0] == 404
         assert s.req("POST", "/models/unload", {})[0] == 200
         assert all(d["status"]["value"] == "unloaded" for d in s.req("GET", "/v1/models")[2]["data"])

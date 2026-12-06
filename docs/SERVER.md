@@ -7,7 +7,7 @@ status (implemented / partial / n/a / unsupported) is in [SERVER_COMPAT.md](SERV
 
 Chat templates run through the Jinja interpreter (`src/jinja`): the model's own `chat_template.jinja`, `--chat-template chatml|TEXT`, `--chat-template-file`. Tools (`tools`, `tool_choice`,
 `parallel_tool_calls`, tool-call history) produce OpenAI `tool_calls`, also as streaming deltas; `grammar`, `json_schema`, `response_format` and forced tool choices are enforced by the GBNF sampler (`src/grammar`)
-on host logits. Anthropic `/v1/messages` and OpenAI `/v1/responses` are translated onto the chat path. Still unavailable: embeddings, rerank, audio, runtime LoRA, router mode, `/tools`, `/cors-proxy`. Requests run concurrently: `--parallel N` creates N slots = N engine sequences (own KV / recurrent state) over one copy of the weights; the server interleaves their prefill chunks and decode steps (no batched forward yet, see Slots and concurrency).
+on host logits. Anthropic `/v1/messages` and OpenAI `/v1/responses` are translated onto the chat path. Still unavailable: embeddings, rerank, audio, runtime LoRA, `/tools`, `/cors-proxy`. Requests run concurrently: `--parallel N` creates N slots = N engine sequences (own KV / recurrent state) over one copy of the weights; the server interleaves their prefill chunks and decode steps (no batched forward yet, see Slots and concurrency).
 
 ## Web UI
 
@@ -69,6 +69,8 @@ Scheduling: every engine operation (one prefill chunk, or one decode step plus t
 A long prompt is prefilled in `--prefill-chunk` pieces; while another slot is decoding, chunks shrink to 1024 tokens (`QV_SHARED_CHUNK`) so decode steps are not stalled for a whole 2048-token chunk. Abort / disconnect frees the slot immediately.
 Limits: decode steps of different slots are interleaved, not batched (the GPU does one sequence's step at a time; aggregate throughput gain comes from overlapping host work, see docs/PERFORMANCE.md "Concurrent requests"); `--mtp` supports one sequence (the slots then share it and requests run one at a time).
 `/slots/:id?action=save|restore|erase` waits for that slot to be idle and acts on its own sequence. Model switching (`--models-preset`) waits for all running requests and blocks new ones while it loads; requests of the active model run concurrently.
+With `--models-preset FILE`, the WebUI lists models from the presets. The server keeps one model resident and frees its weights and cached state before loading another. API clients can list presets with `GET /v1/models`, choose a model in the `model` field of a generation request, or manage residency with `POST /models/load` and `POST /models/unload` using `{"model":"preset-id"}`.
+
 Prefix reuse (`cache_prompt`): if the new prompt starts with the tokens already in the slot only the suffix is evaluated (`timings.cache_n`, `usage.prompt_tokens_details.cached_tokens`, `tokens_cached`).
 The recurrent state cannot be rewound, so an identical repeated prompt is re-evaluated. Context end stops generation (`stop_type: limit`, `truncated: true`).
 

@@ -233,9 +233,50 @@ void App::handle_model_load(const http::Request& req, http::Conn& c, bool load) 
     }
 }
 
-void App::handle_props(http::Conn& c) {
+void App::handle_model_events(http::Conn& c) {
+    if (!has_presets()) throw_error(404, "router mode is not active", "not_found_error");
+    if (!c.begin_stream(200, "text/event-stream", {{"Cache-Control", "no-cache"}})) return;
+    std::vector<std::string> previous(presets.size());
+    // The WebUI reconnects after EOF. Bound the connection lifetime so an
+    // idle browser does not hold up server shutdown.
+    const auto deadline = Clock::now() + std::chrono::seconds(5);
+    while (Clock::now() < deadline && !c.peer_closed()) {
+        std::string events;
+        {
+            std::lock_guard<std::mutex> lock(state_mu_);
+            for (size_t i = 0; i < presets.size(); ++i) {
+                const auto& id = presets[i].id;
+                const char* status = id == active_preset_id ? "loaded"
+                    : active_preset_id.empty() && id == model_id ? "loading" : "unloaded";
+                if (previous[i] == status) continue;
+                previous[i] = status;
+                Value data = Value::object();
+                data.set("status", status);
+                Value event = Value::object();
+                event.set("event", "model_status");
+                event.set("model", id);
+                event.set("data", std::move(data));
+                events += "data: " + event.dump() + "\n\n";
+            }
+        }
+        if (!events.empty() && !c.write_chunk(events)) return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+    c.end_chunks();
+}
+
+void App::handle_props(const http::Request& req, http::Conn& c) {
     std::lock_guard<std::mutex> slk(state_mu_);
+    if (has_presets()) {
+        const auto requested = req.param("model");
+        if (!requested.empty()) {
+            const auto* preset = find_preset(requested);
+            if (!preset) throw_error(404, "The model '" + requested + "' does not exist", "model_not_found");
+            if (preset->id != active_preset_id) throw_error(503, "Model is not loaded", "unavailable_error");
+        }
+    }
     Value r = Value::object();
+    if (has_presets() && req.param("model").empty()) r.set("role", "router");
     Task dt;
     parse_sampling(Value::object(), dt);
     dt.n_predict = o.n_predict;
@@ -550,11 +591,12 @@ void App::route(const http::Request& req, http::Conn& c) {
         const bool get = m == "GET" || m == "HEAD", post = m == "POST";
         if (get && (path == "/health" || path == "/v1/health")) { Value v = Value::object(); v.set("status", "ok"); respond_json(c, 200, v); return; }
         if (get && path == "/metrics") { handle_metrics(c); return; }
-        if (get && path == "/props") { handle_props(c); return; }
+        if (get && path == "/props") { handle_props(req, c); return; }
         if (post && path == "/props") {
             if (!o.props) throw_error(501, "This server does not support changing global properties. Start it with `--props`", "not_supported_error");
             Value v = Value::object(); v.set("success", true); respond_json(c, 200, v); return;
         }
+        if (m == "GET" && path == "/models/sse") { handle_model_events(c); return; }
         if (get && (path == "/models" || path == "/v1/models")) { handle_models(c); return; }
         if (post && (path == "/models/load" || path == "/v1/models/load")) { handle_model_load(req, c, true); return; }
         if (post && (path == "/models/unload" || path == "/v1/models/unload")) { handle_model_load(req, c, false); return; }
@@ -690,8 +732,8 @@ const ModelPreset* App::find_preset(const std::string& name) const {
 }
 
 void App::unload_model() {
-    eng.reset();
     std::lock_guard<std::mutex> slk(state_mu_);
+    eng.reset();
     venc.reset();
     tmpl.reset();
     {

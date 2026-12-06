@@ -311,7 +311,8 @@ class App {
     void handle_tokenize(const http::Request&, http::Conn&);
     void handle_detokenize(const http::Request&, http::Conn&);
     void handle_apply_template(const http::Request&, http::Conn&);
-    void handle_props(http::Conn&);
+    void handle_model_events(http::Conn&);
+    void handle_props(const http::Request&, http::Conn&);
     void handle_slots(const http::Request&, http::Conn&);
     void handle_slot_action(const http::Request&, http::Conn&, int id);
     void handle_metrics(http::Conn&);
