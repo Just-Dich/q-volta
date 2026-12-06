@@ -142,6 +142,26 @@ ToolCycle repeated_tool_cycle(const Value& messages) {
     return {};
 }
 
+// The anchor has been sampled but is not yet in the committed history.
+std::span<const int> lookup_draft(const std::vector<int>& history, int anchor, int limit) {
+    constexpr size_t window = 4096;
+    if (limit < 2 || history.size() < 5) return {};
+    const size_t end = history.size();
+    const size_t start = end > window ? end - window : 0;
+    for (size_t prefix : {size_t{3}, size_t{2}}) {
+        for (size_t at = end - 2; at > start + prefix; --at) {
+            if (history[at] != anchor || !std::equal(history.begin() + end - prefix,
+                    history.end(), history.begin() + at - prefix)) continue;
+            const size_t count = std::min(size_t(limit), end - at - 1);
+            if (count < 2) continue;
+            auto draft = std::span<const int>(history).subspan(at + 1, count);
+            if (std::all_of(draft.begin(), draft.end(), [](int token) { return token >= 0; }))
+                return draft;
+        }
+    }
+    return {};
+}
+
 std::string valid_utf8(const std::string& s) {  // replace invalid sequences with U+FFFD (for token "text" fields)
     std::string o;
     for (size_t i = 0; i < s.size();) {
@@ -1278,7 +1298,14 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                             EngOp op(*this, sid);
                             if (la_saved) eng->state_save();
                             if (gtc) eng->decode_greedy_constrained(tk, (int)la_base_pos, room, lookahead, gtc.get());
-                            else eng->decode_greedy(tk, (int)la_base_pos, room, lookahead, false);
+                            else {
+                                static const bool lookup = std::getenv("QV_INK_LOOKUP_DRAFT") != nullptr;
+                                const auto draft = lookup && !gmask
+                                    ? lookup_draft(cached_, tk, std::min(room - 1, eng->greedy_draft_limit()))
+                                    : std::span<const int>{};
+                                if (draft.empty() || !eng->verify_greedy_draft(tk, (int)la_base_pos, draft, lookahead))
+                                    eng->decode_greedy(tk, (int)la_base_pos, room, lookahead, false);
+                            }
                         } else {
                             auto has_sampler = [&](const char* name) {
                                 return std::find(t.sp.samplers.begin(), t.sp.samplers.end(), name) != t.sp.samplers.end();

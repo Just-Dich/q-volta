@@ -85,6 +85,7 @@ class InklingEngine final : public Engine {
         g_fwd_ = g_dec_ = nullptr;
         if (h_tp_) cudaFreeHost(h_tp_);
         for (int i = 0; i < 9; ++i) if (g_mtp_[i]) cudaGraphExecDestroy(g_mtp_[i]);
+        for (auto graph : g_lookup_) if (graph) cudaGraphExecDestroy(graph);
         for (void* p : allocs_) cudaFree(p);
         cudaFree(weights_);
         if (mw_) cudaFree(mw_);
@@ -174,6 +175,35 @@ class InklingEngine final : public Engine {
         out.resize(n);
         QV_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_gen_ + start_pos, n * sizeof(int), cudaMemcpyDeviceToHost, stream_));
         QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    int greedy_draft_limit() const override {
+        return mtp_ && opt_.mtp ? std::min(7, opt_.mtp_depth) : 0;
+    }
+    bool verify_greedy_draft(int first, int pos, std::span<const int> draft, std::vector<int>& out) override {
+        const int rows = static_cast<int>(draft.size()) + 1;
+        if (draft.empty() || draft.size() > size_t(greedy_draft_limit()) ||
+            pos < 0 || pos > opt_.max_ctx - rows) return false;
+        int tokens[8] = {first};
+        std::copy(draft.begin(), draft.end(), tokens + 1);
+        int state[8] = {first, pos};
+        QV_CUDA_CHECK(cudaMemcpyAsync(vtok_, tokens, rows * sizeof(int), cudaMemcpyHostToDevice, stream_));
+        QV_CUDA_CHECK(cudaMemcpyAsync(vst_, state, sizeof state, cudaMemcpyHostToDevice, stream_));
+        if (!g_lookup_[rows]) g_lookup_[rows] = sp_capture([&] {
+            verify_forward(rows);
+            ik::accept_rows(vtok_, vy_, rows, vst_, d_gen_, nacc_hist_, stream_);
+            commit_verified_rows(rows);
+        });
+        QV_CUDA_CHECK(cudaGraphLaunch(g_lookup_[rows], stream_));
+        QV_CUDA_CHECK(cudaMemcpyAsync(state, vst_, sizeof state, cudaMemcpyDeviceToHost, stream_));
+        QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        out.resize(state[3]);
+        QV_CUDA_CHECK(cudaMemcpyAsync(out.data(), d_gen_, out.size() * sizeof(int), cudaMemcpyDeviceToHost, stream_));
+        QV_CUDA_CHECK(cudaStreamSynchronize(stream_));
+        ++mstats_.cycles;
+        mstats_.drafted += draft.size();
+        mstats_.accepted += state[5];
+        return true;
     }
 
     bool has_speculative_decode() const override { return mtp_ && opt_.mtp; }

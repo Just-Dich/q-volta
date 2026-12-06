@@ -1,5 +1,6 @@
 // Public inference API (backend-independent).
 #pragma once
+#include <span>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -60,6 +61,9 @@ class Engine {
     }
     // Constrained MTP variants: verify-time TokenConstraint; may return fewer than `n` tokens if `tc->is_eog(tok)` or `tc->is_dead()`.
     virtual bool has_constrained_mtp() const { return false; }
+    // Verify a caller-provided greedy draft. An unsupported engine returns false.
+    virtual bool verify_greedy_draft(int, int, std::span<const int>, std::vector<int>&) { return false; }
+    virtual int greedy_draft_limit() const { return 0; }
     virtual void decode_greedy_constrained(int first, int start_pos, int n, std::vector<int>& out, TokenConstraint* tc) {
         (void)tc;
         decode_greedy(first, start_pos, n, out, false);

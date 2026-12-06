@@ -50,6 +50,7 @@ float* dlog_ = nullptr;
 int *d_dq_id_ = nullptr, *d_dq_cnt_ = nullptr, *h_dq_id_ = nullptr, *h_dq_cnt_ = nullptr;
 float *d_dq_prob_ = nullptr, *h_dq_prob_ = nullptr;
 cudaGraphExec_t g_mtp_[9] = {};
+cudaGraphExec_t g_lookup_[9] = {};
 MtpStats mstats_;
 
 QMat mqmat(const ModelFile& mf, const std::string& n) {
