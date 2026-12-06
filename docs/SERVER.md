@@ -62,6 +62,9 @@ Up to N requests generate at the same time; the N+1th waits FIFO (`/metrics` `re
 (longest wins), else an empty slot, else the least recently used. `cache_prompt` therefore works per slot: two conversations alternating keep their own prefixes.
 **`--ctx-size N` is the TOTAL context shared by the slots**: every slot gets `N / parallel` tokens (llama-server splits the same way without `--kv-unified`); `n_ctx` in `/props` and `/slots` is that per-slot value, a prompt longer than it is rejected.
 `--parallel 1` gives the whole context to one request. Memory: weights + N x (KV of its context + fixed per-sequence state; Inkling 0.19 GiB, Qwen3.8-27B ~0.07 GiB + KV) + one shared scratch / prefill buffer set.
+
+For Qwen4 CUDA, `QV_QWEN4_WEIGHT_VRAM_MIB` limits device storage for the main weight file. The loader places whole blobs in mapped host RAM and prefers the expert region so that the dense tail can stay resident. The MTP sidecar and CUDA workspaces have their own allocations. With the variable unset, the main weights are loaded into VRAM.
+
 Scheduling: every engine operation (one prefill chunk, or one decode step plus the fetch of its argmax / logits) takes the engine through a FIFO ticket mutex, so running requests interleave round-robin; host work (sampling, detokenization, SSE writes) runs outside the lock and overlaps other slots' GPU work.
 A long prompt is prefilled in `--prefill-chunk` pieces; while another slot is decoding, chunks shrink to 1024 tokens (`QV_SHARED_CHUNK`) so decode steps are not stalled for a whole 2048-token chunk. Abort / disconnect frees the slot immediately.
 Limits: decode steps of different slots are interleaved, not batched (the GPU does one sequence's step at a time; aggregate throughput gain comes from overlapping host work, see docs/PERFORMANCE.md "Concurrent requests"); `--mtp` supports one sequence (the slots then share it and requests run one at a time).

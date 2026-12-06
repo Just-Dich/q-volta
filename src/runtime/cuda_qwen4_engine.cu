@@ -8,9 +8,13 @@
 #include "../backends/cuda/qwen4/sparse_attention.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <string_view>
 #include <utility>
 
 namespace qv {
@@ -60,7 +64,7 @@ public:
     }
 
     template<class T>
-    T* alloc(size_t count) {
+    T* alloc(size_t count, T** host_address = nullptr) {
         if (!count) return nullptr;
         T* host = nullptr;
         check(cudaHostAlloc(&host, count * sizeof(T), cudaHostAllocMapped));
@@ -68,6 +72,7 @@ public:
             T* device = nullptr;
             check(cudaHostGetDevicePointer(&device, host, 0));
             allocations_.push_back(host);
+            if (host_address) *host_address = host;
             return device;
         } catch (...) {
             cudaFreeHost(host);
@@ -153,7 +158,7 @@ public:
 
         sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
                    q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
-        upload_weights(model);
+        upload_weights(model, weight_vram_limit());
         bind(model);
         if (options.mtp) bind_mtp(model);
         allocate_workspaces();
@@ -290,7 +295,18 @@ private:
     CudaStorage weights_, state_;
     MappedHostStorage host_cache_;
     CudaStream stream_;
-    uint8_t* file_ = nullptr;
+    struct WeightFile {
+        uint8_t* device = nullptr;
+        uint8_t* mapped = nullptr;
+        size_t host_begin = 0, host_end = 0;
+
+        uint8_t* at(size_t offset) const {
+            if (offset < host_begin) return device + offset;
+            if (offset < host_end) return mapped + (offset - host_begin);
+            return device + host_begin + (offset - host_end);
+        }
+    };
+    WeightFile file_;
     std::unique_ptr<Qwen4NgramTable> ngrams_;
     std::vector<int64_t> rows_;
     std::vector<Layer> layers_;
@@ -326,17 +342,74 @@ private:
         if (count) check(cudaMemsetAsync(p, 0, count * sizeof(T), stream_.value));
     }
 
-    void upload_weights(const ModelFile& model) {
+    static size_t weight_vram_limit() {
+        const char* setting = std::getenv("QV_QWEN4_WEIGHT_VRAM_MIB");
+        if (!setting) return std::numeric_limits<size_t>::max();
+        const std::string_view value(setting);
+        size_t mib = 0;
+        const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), mib);
+        if (error != std::errc{} || end != value.data() + value.size() ||
+            mib > (std::numeric_limits<size_t>::max() >> 20)) {
+            throw std::runtime_error("QV_QWEN4_WEIGHT_VRAM_MIB must be a nonnegative MiB count");
+        }
+        return mib << 20;
+    }
+
+    void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max()) {
         std::ifstream input(model.bin_path, std::ios::binary);
         if (!input) throw std::runtime_error("cannot open Qwen4 weights: " + model.bin_path);
-        file_ = weights_.alloc<uint8_t>(model.bin_size);
-        std::vector<char> chunk(32 << 20);
-        for (size_t offset = 0; offset < model.bin_size;) {
-            const size_t count = std::min<uint64_t>(chunk.size(), model.bin_size - offset);
-            if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
-            check(cudaMemcpy(file_ + offset, chunk.data(), count, cudaMemcpyHostToDevice));
-            offset += count;
+        size_t host_end = 0;
+        for (const auto& [name, t] : model.tensors) {
+            if (name.find(".experts.") == std::string::npos) continue;
+            host_end = std::max<size_t>(host_end, std::max(t.off_q + t.nbytes_q, t.off_sm + t.nbytes_sm));
         }
+        // Keep the dense tail resident if the expert region alone can cover
+        // the offload. Some files interleave small dense tensors with experts.
+        const size_t needed = model.bin_size - std::min<size_t>(model.bin_size, limit);
+        if (!needed || host_end < needed) host_end = model.bin_size;
+        size_t host_begin = host_end - needed;
+        auto move_to_boundary = [&](size_t& boundary, bool right) {
+            size_t previous;
+            do {
+                previous = boundary;
+                for (const auto& [name, t] : model.tensors) {
+                    for (auto [off, size] : {std::pair{t.off, t.nbytes}, std::pair{t.off_q, t.nbytes_q},
+                                            std::pair{t.off_sm, t.nbytes_sm}}) {
+                        if (off < boundary && size > boundary - off) boundary = right ? off + size : off;
+                    }
+                }
+            } while (boundary != previous);
+        };
+        if (needed) {
+            move_to_boundary(host_begin, false);
+            move_to_boundary(host_end, true);
+        }
+        const size_t host_bytes = host_end - host_begin;
+        const size_t device_bytes = model.bin_size - host_bytes;
+        file_ = {};
+        file_.host_begin = host_begin;
+        file_.host_end = host_end;
+        file_.device = weights_.alloc<uint8_t>(device_bytes);
+        uint8_t* host = nullptr;
+        if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_bytes, &host);
+        std::vector<char> chunk(std::min<size_t>(device_bytes, 32u << 20));
+        auto upload = [&](size_t bytes, uint8_t* destination) {
+            while (bytes) {
+                const size_t count = std::min(chunk.size(), bytes);
+                if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
+                check(cudaMemcpy(destination, chunk.data(), count, cudaMemcpyHostToDevice));
+                destination += count;
+                bytes -= count;
+            }
+        };
+        upload(host_begin, file_.device);
+        if (host_bytes) {
+            if (!input.read(reinterpret_cast<char*>(host), host_bytes))
+                throw std::runtime_error("short read on Qwen4 host weights");
+            std::fprintf(stderr, "Qwen4 weights: %zu MiB VRAM, %zu MiB mapped RAM\n",
+                         device_bytes >> 20, host_bytes >> 20);
+        }
+        if (host_end < model.bin_size) upload(model.bin_size - host_end, file_.device + host_begin);
     }
 
     QMat quant(const ModelFile& model, const std::string& name, int n, int k, int experts = 0) {
@@ -352,7 +425,7 @@ private:
             t.nbytes_sm != rows * (k / t.group) * sizeof(__half2)) {
             throw std::runtime_error("invalid Qwen4 quant tensor size: " + name);
         }
-        return {reinterpret_cast<uint32_t*>(file_ + t.off_q), reinterpret_cast<__half2*>(file_ + t.off_sm),
+        return {reinterpret_cast<uint32_t*>(file_.at(t.off_q)), reinterpret_cast<__half2*>(file_.at(t.off_sm)),
                 n, k, t.bits, t.group == 128 ? 7 : 6};
     }
 
@@ -361,7 +434,7 @@ private:
         if (t.kind != Kind::F32 || t.nbytes != count * sizeof(float)) {
             throw std::runtime_error("unexpected Qwen4 f32 tensor: " + name);
         }
-        return reinterpret_cast<float*>(file_ + t.off);
+        return reinterpret_cast<float*>(file_.at(t.off));
     }
 
     DMat16 dense16(const ModelFile& model, const std::string& name, int n, int k) {
@@ -370,7 +443,7 @@ private:
             t.nbytes != size_t(n) * k * sizeof(__half)) {
             throw std::runtime_error("unexpected Qwen4 f16 matrix: " + name);
         }
-        return {reinterpret_cast<__half*>(file_ + t.off), n, k};
+        return {reinterpret_cast<__half*>(file_.at(t.off)), n, k};
     }
 
     float* transform(const ModelFile& model, const std::string& name, int n, bool log_decay = false) {
@@ -472,7 +545,7 @@ private:
             sidecar.cfg.qwen4.experts != cfg_.qwen4.experts) {
             throw std::runtime_error("incompatible Qwen4 MTP sidecar");
         }
-        auto* main_weights = file_;
+        const auto main_weights = file_;
         upload_weights(sidecar);
         mtp_layer_.sparse = true;
         bind_branches(sidecar, "mtp.layers.0.", mtp_layer_);
