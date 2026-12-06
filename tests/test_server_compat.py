@@ -1705,19 +1705,59 @@ def test_inkling_reminds_after_repeated_tool_result():
         alternating = start + pair("call_2", path="./src") + pair("call_3")
         three_steps = alternating[:3] + pair("call_2", path="./src") + pair("call_3", path="./test")
         three_steps += pair("call_4") + pair("call_5", path="./src") + pair("call_6", path="./test")
+        versions = ("3.1.0.1", "3.1.0", "3.1", "3.1.1", "3.1.0.1")
+        shell = {"type": "function", "function": {"name": "bash", "parameters": {
+            "type": "object", "properties": {"command": {"type": "string"}}}}}
+
+        def version_edit(call_id, old, new, result=None):
+            command = (
+                f"""grep wgpu Cargo.toml; sed -i 's/wgpu = "{old}"/wgpu = "{new}"/' Cargo.toml; """
+                "grep wgpu Cargo.toml"
+            )
+            turns = pair(call_id, result=result or f'wgpu = "{old}"\nwgpu = "{new}"')
+            turns[0]["tool_calls"][0]["function"] = {"name": "bash", "arguments": json.dumps({"command": command})}
+            return turns
+
+        four_steps = start[:1]
+        for i, (old, new) in enumerate(zip(versions, versions[1:])):
+            four_steps += version_edit(f"edit_{i}", old, new)
+        repeated_edit = version_edit("edit_4", *versions[:2])
+        changed_result = version_edit("edit_4", *versions[:2], result="Cargo.toml already updated")
+        diagnostics = four_steps + repeated_edit + pair("check_1", path="cargo check", result="no matching version")
+        diagnostics += pair("check_2", path="cargo search wgpu", result="wgpu = 31.0.1")
+        recovery = diagnostics + pair("check_3", path="cargo info wgpu") + pair("check_4", path="cargo update")
+        repeated_edit[0]["reasoning_content"] = "Misread the resolver output."
         for history, choice, expected in [
             (alternating, "auto", False),
             (alternating + pair("call_4", path="./src"), "auto", True),
             (alternating + pair("call_4", path="./src", result="index.html"), "auto", False),
             (three_steps, "auto", True),
+            (four_steps, "auto", False),
+            (four_steps + repeated_edit, "auto", True),
+            (four_steps + changed_result, "auto", False),
+            (diagnostics, "auto", True),
+            (recovery, "auto", True),
+            (recovery + pair("done", path="cargo check", result="build succeeded"), "auto", False),
             (start, "auto", False),
             (start + pair("call_2"), "auto", True),
             (start + pair("call_2", path="./src"), "auto", False),
             (start + pair("call_2", result="index.html"), "auto", False),
             (start + pair("call_2"), "required", False),
         ]:
-            status, _, reply = s.req("POST", "/apply-template", {"messages": history, "tools": [tool], "tool_choice": choice})
+            status, _, reply = s.req("POST", "/apply-template", {"messages": history, "tools": [tool, shell], "tool_choice": choice})
             assert status == 200, reply
             assert ("The latest tool calls are repeating a sequence" in reply["prompt"]) == expected
+            if repeated_edit[0] in history:
+                assert ("Misread the resolver output." in reply["prompt"]) != expected
+            if history == diagnostics:
+                prompt = reply["prompt"]
+                assert prompt.index("cargo remove CRATE && cargo add CRATE && cargo check") < prompt.index("Build a game.")
+                assert "3.1.0.1" not in reply["prompt"]
+                assert "wgpu = 31.0.1" in reply["prompt"]
+            if history == four_steps + repeated_edit:
+                assert 'wgpu = "3.1.0"' in reply["prompt"]
+        status, _, reply = s.req("POST", "/apply-template", {"messages": start[:1], "reasoning_effort": "none"})
+        assert status == 200, reply
+        assert "Thinking effort level: 0<|end_message|>" in reply["prompt"]
     finally:
         s.stop()

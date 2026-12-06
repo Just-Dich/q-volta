@@ -65,7 +65,13 @@ struct Body {
 
 // Compare complete single-call rounds at the end of the history. Distinct
 // call IDs are expected, but each result must refer to its own call.
-bool repeated_tool_cycle(const Value& messages) {
+struct ToolCycle {
+    size_t period = 0;
+    size_t begin = 0;
+    size_t end = 0;
+};
+
+ToolCycle repeated_tool_cycle(const Value& messages) {
     const auto& history = messages.items();
     struct Round {
         std::string name, arguments, output;
@@ -97,18 +103,43 @@ bool repeated_tool_cycle(const Value& messages) {
         round.output = result->dump();
         return true;
     };
-    constexpr size_t max_period = 3;
+    constexpr size_t max_period = 8;
     Round rounds[2 * max_period];
-    size_t count = 0;
-    for (; count < 2 * max_period && history.size() >= 2 * (count + 1); ++count) {
-        if (!read(history.size() - 2 * (count + 1), rounds[count])) break;
-        // Acknowledge only complete repetitions of the most recent cycle.
-        if (count % 2 == 1) {
-            const size_t period = (count + 1) / 2;
-            if (std::equal(rounds, rounds + period, rounds + period)) return true;
+    auto ends_in_cycle = [&](size_t end, size_t min_period) -> ToolCycle {
+        for (size_t count = 0; count < 2 * max_period && end >= 2 * (count + 1); ++count) {
+            if (!read(end - 2 * (count + 1), rounds[count])) break;
+            if (count % 2 == 1) {
+                const size_t period = (count + 1) / 2;
+                if (period >= min_period && std::equal(rounds, rounds + period, rounds + period))
+                    return {period, end - 2 * (count + 1), end};
+            }
+
+            // A longer series of edits can return to its starting state before
+            // a full second pass. Require the exact command and output to recur,
+            // with distinct intervening commands from the same tool.
+            if (count >= 4 && count <= max_period && rounds[0] == rounds[count]) {
+                bool distinct = true;
+                for (size_t j = 1; distinct && j < count; ++j) {
+                    distinct = rounds[j].name == rounds[0].name &&
+                        std::none_of(rounds, rounds + j, [&](const Round& previous) {
+                            return previous.arguments == rounds[j].arguments;
+                        });
+                }
+                if (distinct) return {count, end - 2 * (count + 1), end};
+            }
         }
+        return {};
+    };
+    if (const auto cycle = ends_in_cycle(history.size(), 1); cycle.period) return cycle;
+
+    // Keep the guidance through the first diagnostic steps after a long cycle.
+    Round followup;
+    for (size_t end = history.size(), i = 0; i < 4 && end >= 2; ++i) {
+        if (!read(end - 2, followup)) break;
+        end -= 2;
+        if (const auto cycle = ends_in_cycle(end, 4); cycle.period) return cycle;
     }
-    return false;
+    return {};
 }
 
 std::string valid_utf8(const std::string& s) {  // replace invalid sequences with U+FFFD (for token "text" fields)
@@ -494,17 +525,54 @@ Task App::parse_task(const Value& body, Kind kind) {
             if (v->is_bool()) ci.enable_thinking = v->as_bool();
             else if (v->is_string()) throw_error(400, "invalid type for \"enable_thinking\" (expected boolean, got string)");
         }
+        const bool inkling = tok.token_id("<|content_thinking|>") >= 0;
         ci.reasoning_effort = o.reasoning_effort;
         if (const Value* v = kwargs.find("reasoning_effort"); v && v->is_string()) ci.reasoning_effort = v->as_string();
         if (const Value* re = b.g("reasoning_effort")) {
             if (re->is_string()) {
                 std::string e = re->as_string();
-                if (e == "none") { ci.enable_thinking = false; ci.reasoning_effort.clear(); }
+                if (e == "none") {
+                    ci.enable_thinking = false;
+                    ci.reasoning_effort.clear();
+                    if (inkling) kwargs.set("reasoning_effort", "none");
+                }
                 else if (!e.empty()) ci.reasoning_effort = e == "high" ? "xhigh" : e == "minimal" ? "low" : e;
             }
         }
-        if (has_tools && tool_choice == "auto" && tok.token_id("<|content_thinking|>") >= 0 &&
-            repeated_tool_cycle(ci.messages)) {
+        const auto tool_cycle = has_tools && tool_choice == "auto" && inkling
+            ? repeated_tool_cycle(ci.messages) : ToolCycle{};
+        if (tool_cycle.period) {
+            if (tool_cycle.period >= 4) {
+                auto& history = ci.messages.items();
+                // Keep the latest observed state if the agent has yet to
+                // gather fresh evidence. Remove only complete cycle rounds.
+                const size_t end = tool_cycle.end == history.size() ? tool_cycle.end - 2 : tool_cycle.end;
+                history.erase(history.begin() + tool_cycle.begin, history.begin() + end);
+                for (auto it = history.rbegin(); it != history.rend(); ++it) {
+                    const Value* role = it->find("role");
+                    if (!role || !role->is_string() || role->as_string() == "user") break;
+                    if (role->as_string() == "assistant" && it->find("reasoning_content"))
+                        it->set("reasoning_content", Value());
+                }
+            }
+            if (tool_cycle.period >= 4) {
+                Value guidance = Value::object();
+                guidance.set("role", "system");
+                guidance.set("content",
+                    "Cargo recovery: If cargo check rejects a dependency requirement, delegate version selection to Cargo. "
+                    "For a plain dependency entry with no additional compatibility constraints, "
+                    "run cargo remove CRATE && cargo add CRATE && cargo check, replacing CRATE with the dependency name. "
+                    "Restore the original entry if adding the dependency fails. "
+                    "For dependencies with features or explicit compatibility constraints, preserve them and query the registry "
+                    "before editing. Use Cargo's exit code to verify the build.");
+                auto& history = ci.messages.items();
+                // Give the recovery procedure before the user turn, where Inkling expects system instructions.
+                auto turn = std::find_if(history.rbegin(), history.rend(), [](const Value& message) {
+                    const Value* role = message.find("role");
+                    return role && role->is_string() && role->as_string() == "user";
+                });
+                history.insert(turn == history.rend() ? history.begin() : std::prev(turn.base()), std::move(guidance));
+            }
             Value reminder = Value::object();
             reminder.set("role", "system");
             reminder.set("content", "The latest tool calls are repeating a sequence with identical results. "
