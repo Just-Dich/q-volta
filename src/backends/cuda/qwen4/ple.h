@@ -35,6 +35,7 @@ struct Qwen4PleScratch {
     size_t meta_stride = 0;
     uint32_t* dev_codes = nullptr;
     __half2* dev_meta = nullptr;
+    cudaEvent_t upload_done = nullptr;
 };
 
 struct Qwen4PleSeqScratch {

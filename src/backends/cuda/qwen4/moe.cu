@@ -170,6 +170,215 @@ QMat staged_mat(QMat base, int expert, bool use_q_buf, uint32_t* q_buf, bool use
     return m;
 }
 
+bool can_use_gpu_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
+                     int experts, int topk, bool is_pair) {
+    static const bool env_cfg = std::getenv("QV_GEMV_CFG") != nullptr;
+    if (env_cfg || expert_uses_dma(w, tmp.dma) || !tmp.gpu) return false;
+    const auto* g = tmp.gpu;
+    const int inter = w.expert_down.K;
+    if (experts <= 0 || experts > 512 || topk <= 0 || topk > 32 || (inter & 31) != 0) return false;
+    if (w.expert_gate_up.sm8 || w.expert_down.sm8) return false;
+    if ((w.expert_gate_up.gshift != 6 && w.expert_gate_up.gshift != 7) ||
+        (w.expert_down.gshift != 6 && w.expert_down.gshift != 7)) return false;
+    if (g->max_tasks < (is_pair ? 2 * topk : topk)) return false;
+    if (!g->task_exp || !g->task_w0 || !g->shared_scale || !g->gu0 || !g->act0 || !g->as0 || !g->dn0 || !g->shared_dn) {
+        return false;
+    }
+    if (is_pair && (!g->task_mode || !g->task_w1 || !g->gu1 || !g->act1 || !g->as1 || !g->dn1)) {
+        return false;
+    }
+    return true;
+}
+
+__global__ void qwen4_route_single_kernel(const float* __restrict__ logits, int experts, int topk,
+                                          bool normalize_topk, int* __restrict__ task_exp,
+                                          float* __restrict__ task_w0, float* __restrict__ shared_scale) {
+    __shared__ float sl[512];
+    for (int i = threadIdx.x; i < experts; i += blockDim.x) {
+        sl[i] = logits[i];
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int exps[32];
+    float vals[32];
+    for (int r = 0; r < topk; ++r) {
+        exps[r] = -1;
+        vals[r] = 0.0f;
+    }
+    for (int i = 0; i < experts; ++i) {
+        const float v = sl[i];
+        int pos = -1;
+        for (int r = 0; r < topk; ++r) {
+            if (exps[r] == -1 || v > vals[r]) { pos = r; break; }
+        }
+        if (pos >= 0) {
+            for (int r = topk - 1; r > pos; --r) {
+                exps[r] = exps[r - 1];
+                vals[r] = vals[r - 1];
+            }
+            exps[pos] = i;
+            vals[pos] = v;
+        }
+    }
+    const float maximum = vals[0];
+    float sum = 0.0f;
+    for (int r = 0; r < topk; ++r) {
+        vals[r] = expf(vals[r] - maximum);
+        sum += vals[r];
+    }
+    if (!normalize_topk) {
+        sum = 0.0f;
+        for (int i = 0; i < experts; ++i) sum += expf(sl[i] - maximum);
+    }
+    for (int r = 0; r < topk; ++r) {
+        task_exp[r] = exps[r];
+        task_w0[r] = vals[r] / sum;
+    }
+    shared_scale[0] = 1.0f / (1.0f + expf(-logits[experts]));
+}
+
+__global__ void qwen4_route_pair_kernel(const float* __restrict__ logits, int experts, int topk,
+                                        bool normalize_topk, int* __restrict__ task_exp,
+                                        int* __restrict__ task_mode, float* __restrict__ task_w0,
+                                        float* __restrict__ task_w1, float* __restrict__ shared_scale) {
+    __shared__ float sl0[512];
+    __shared__ float sl1[512];
+    const int stride = experts + 1;
+    for (int i = threadIdx.x; i < experts; i += blockDim.x) {
+        sl0[i] = logits[i];
+        sl1[i] = logits[stride + i];
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    auto select_top = [&](const float* sl, int* exps, float* vals) {
+        for (int r = 0; r < topk; ++r) {
+            exps[r] = -1;
+            vals[r] = 0.0f;
+        }
+        for (int i = 0; i < experts; ++i) {
+            const float v = sl[i];
+            int pos = -1;
+            for (int r = 0; r < topk; ++r) {
+                if (exps[r] == -1 || v > vals[r]) { pos = r; break; }
+            }
+            if (pos >= 0) {
+                for (int r = topk - 1; r > pos; --r) {
+                    exps[r] = exps[r - 1];
+                    vals[r] = vals[r - 1];
+                }
+                exps[pos] = i;
+                vals[pos] = v;
+            }
+        }
+        const float maximum = vals[0];
+        float sum = 0.0f;
+        for (int r = 0; r < topk; ++r) {
+            vals[r] = expf(vals[r] - maximum);
+            sum += vals[r];
+        }
+        if (!normalize_topk) {
+            sum = 0.0f;
+            for (int i = 0; i < experts; ++i) sum += expf(sl[i] - maximum);
+        }
+        for (int r = 0; r < topk; ++r) vals[r] /= sum;
+    };
+
+    int e0[32], e1[32];
+    float w0[32], w1[32];
+    bool matched1[32] = {};
+    select_top(sl0, e0, w0);
+    select_top(sl1, e1, w1);
+
+    int n_tasks = 0;
+    for (int i = 0; i < topk; ++i) {
+        int match_idx = -1;
+        for (int j = 0; j < topk; ++j) {
+            if (!matched1[j] && e1[j] == e0[i]) {
+                match_idx = j;
+                matched1[j] = true;
+                break;
+            }
+        }
+        if (match_idx >= 0) {
+            task_exp[n_tasks] = e0[i];
+            task_mode[n_tasks] = 2;
+            task_w0[n_tasks] = w0[i];
+            task_w1[n_tasks] = w1[match_idx];
+        } else {
+            task_exp[n_tasks] = e0[i];
+            task_mode[n_tasks] = 0;
+            task_w0[n_tasks] = w0[i];
+            task_w1[n_tasks] = 0.0f;
+        }
+        ++n_tasks;
+    }
+    for (int j = 0; j < topk; ++j) {
+        if (!matched1[j]) {
+            task_exp[n_tasks] = e1[j];
+            task_mode[n_tasks] = 1;
+            task_w0[n_tasks] = 0.0f;
+            task_w1[n_tasks] = w1[j];
+            ++n_tasks;
+        }
+    }
+    const int max_tasks = 2 * topk;
+    for (int t = n_tasks; t < max_tasks; ++t) {
+        task_exp[t] = -1;
+        task_mode[t] = 0;
+        task_w0[t] = 0.0f;
+        task_w1[t] = 0.0f;
+    }
+    shared_scale[0] = 1.0f / (1.0f + expf(-logits[experts]));
+    shared_scale[1] = 1.0f / (1.0f + expf(-logits[2 * experts + 1]));
+}
+
+__global__ void silu_mul_moe_batch_kernel(const int* __restrict__ task_exp, const int* __restrict__ task_mode,
+                                          int max_tasks, int inter,
+                                          const float* __restrict__ gu0, float* __restrict__ act0, float* __restrict__ as0,
+                                          const float* __restrict__ gu1, float* __restrict__ act1, float* __restrict__ as1) {
+    const int y = blockIdx.y;
+    const int tok = y / max_tasks;
+    const int t = y % max_tasks;
+    if (task_exp[t] < 0) return;
+    if (task_mode) {
+        const int mode = task_mode[t];
+        if (tok == 0 ? (mode == 1) : (mode == 0)) return;
+    }
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= inter) return;
+    const float* gu = (tok == 0 ? gu0 : gu1) + size_t(t) * (2 * inter);
+    float* act = (tok == 0 ? act0 : act1) + size_t(t) * inter;
+    float* as = (tok == 0 ? as0 : as1) + size_t(t) * (inter >> 5);
+    const float v = silu(gu[i]) * gu[inter + i];
+    act[i] = v;
+    const float s = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) as[i >> 5] = s;
+}
+
+__global__ void moe_reduce_add_kernel(const int* __restrict__ task_exp, const int* __restrict__ task_mode,
+                                      int max_tasks, int hidden,
+                                      const float* __restrict__ dn0, const float* __restrict__ w0,
+                                      const float* __restrict__ dn1, const float* __restrict__ w1,
+                                      const float* __restrict__ shared_dn, const float* __restrict__ shared_scale,
+                                      float* __restrict__ output) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= hidden) return;
+    const int tok = blockIdx.y;
+    const float* dn = (tok == 0) ? dn0 : dn1;
+    const float* w = (tok == 0) ? w0 : w1;
+    float acc = 0.0f;
+    for (int t = 0; t < max_tasks; ++t) {
+        if (task_exp[t] < 0) break;
+        if (task_mode) {
+            const int mode = task_mode[t];
+            if (tok == 0 ? (mode == 1) : (mode == 0)) continue;
+        }
+        acc += dn[size_t(t) * hidden + i] * w[t];
+    }
+    acc += shared_dn[size_t(tok) * hidden + i] * shared_scale[tok];
+    output[size_t(tok) * hidden + i] = acc;
+}
+
 } // namespace
 
 void qwen4_select_experts(std::span<const float> logits,
@@ -220,6 +429,33 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     const int experts = int(host_logits.size()) - 1;
     const int blocks = (hidden + threads - 1) / threads;
     moe_logits<<<experts + 1, threads, 0, stream>>>(w.router, w.shared_gate, input, tmp.logits, hidden, experts);
+    if (can_use_gpu_moe(w, tmp, experts, int(routes.size()), false)) {
+        const auto& g = *tmp.gpu;
+        const int topk = int(routes.size());
+        const int inter = w.expert_down.K;
+        const int shared_width = w.shared_down_proj.K;
+        qwen4_route_single_kernel<<<1, threads, 0, stream>>>(
+            tmp.logits, experts, topk, normalize_topk, g.task_exp, g.task_w0, g.shared_scale);
+        xsum32(input, tmp.input_sums, hidden, stream);
+        gemv_q_moe_grouped(w.expert_gate_up, g.task_exp, nullptr, topk,
+                           input, tmp.input_sums, g.gu0,
+                           nullptr, nullptr, nullptr, 0, 0, stream);
+        silu_mul_moe_batch_kernel<<<dim3((inter + threads - 1) / threads, topk), threads, 0, stream>>>(
+            g.task_exp, nullptr, topk, inter, g.gu0, g.act0, g.as0, nullptr, nullptr, nullptr);
+        gemv_q_moe_grouped(w.expert_down, g.task_exp, nullptr, topk,
+                           g.act0, g.as0, g.dn0,
+                           nullptr, nullptr, nullptr, inter, inter >> 5, stream);
+        gemv_q(w.shared_gate_proj, input, tmp.input_sums, tmp.gate_up, nullptr, stream,
+               expert_gemv_cfg(w.shared_gate_proj));
+        gemv_q(w.shared_up_proj, input, tmp.input_sums, tmp.gate_up + shared_width, nullptr, stream,
+               expert_gemv_cfg(w.shared_up_proj));
+        silu_mul(tmp.gate_up, tmp.gate_up + shared_width, tmp.activated, tmp.act_sums, shared_width, stream);
+        gemv_q(w.shared_down_proj, tmp.activated, tmp.act_sums, g.shared_dn, nullptr, stream,
+               expert_gemv_cfg(w.shared_down_proj));
+        moe_reduce_add_kernel<<<dim3(blocks, 1), threads, 0, stream>>>(
+            g.task_exp, nullptr, topk, hidden, g.dn0, g.task_w0, nullptr, nullptr, g.shared_dn, g.shared_scale, output);
+        return;
+    }
     QV_CUDA_CHECK(cudaMemcpyAsync(host_logits.data(), tmp.logits, host_logits.size_bytes(), cudaMemcpyDeviceToHost, stream));
     QV_CUDA_CHECK(cudaStreamSynchronize(stream));
     qwen4_select_experts(host_logits.first(experts), routes, normalize_topk);
@@ -291,6 +527,38 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
 
     moe_logits_pair<<<dim3(experts + 1, 2), threads, 0, stream>>>(
         w.router, w.shared_gate, input, tmp.logits, hidden, experts);
+    if (can_use_gpu_moe(w, tmp, experts, int(routes0.size()), true)) {
+        const auto& g = *tmp.gpu;
+        const int topk = int(routes0.size());
+        const int max_tasks = 2 * topk;
+        const float* x0 = input;
+        const float* x1 = input + hidden;
+        const float* s0 = tmp.input_sums;
+        const float* s1 = tmp.input_sums + hidden / 32;
+        qwen4_route_pair_kernel<<<1, threads, 0, stream>>>(
+            tmp.logits, experts, topk, normalize_topk, g.task_exp, g.task_mode, g.task_w0, g.task_w1, g.shared_scale);
+        xsum32(input, tmp.input_sums, 2 * hidden, stream);
+        gemv_q_moe_grouped(w.expert_gate_up, g.task_exp, g.task_mode, max_tasks,
+                           x0, s0, g.gu0, x1, s1, g.gu1, 0, 0, stream);
+        silu_mul_moe_batch_kernel<<<dim3((inter + threads - 1) / threads, max_tasks * 2), threads, 0, stream>>>(
+            g.task_exp, g.task_mode, max_tasks, inter, g.gu0, g.act0, g.as0, g.gu1, g.act1, g.as1);
+        gemv_q_moe_grouped(w.expert_down, g.task_exp, g.task_mode, max_tasks,
+                           g.act0, g.as0, g.dn0, g.act1, g.as1, g.dn1, inter, inter >> 5, stream);
+        float* gu0 = tmp.gate_up;
+        float* gu1 = tmp.gate_up + 2 * ew;
+        float* act0 = tmp.activated;
+        float* act1 = tmp.activated + ew;
+        float* as0 = tmp.act_sums;
+        float* as1 = tmp.act_sums + ew / 32;
+        gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
+        gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);
+        silu_mul(gu0, gu0 + shared_width, act0, as0, shared_width, stream);
+        silu_mul(gu1, gu1 + shared_width, act1, as1, shared_width, stream);
+        gemv_q_pair(w.shared_down_proj, act0, as0, g.shared_dn, act1, as1, g.shared_dn + hidden, stream);
+        moe_reduce_add_kernel<<<dim3(blocks, 2), threads, 0, stream>>>(
+            g.task_exp, g.task_mode, max_tasks, hidden, g.dn0, g.task_w0, g.dn1, g.task_w1, g.shared_dn, g.shared_scale, output);
+        return;
+    }
     QV_CUDA_CHECK(cudaMemcpyAsync(host_logits_pair.data(), tmp.logits, host_logits_pair.size_bytes(),
                                   cudaMemcpyDeviceToHost, stream));
     QV_CUDA_CHECK(cudaStreamSynchronize(stream));

@@ -60,6 +60,13 @@ struct Qwen4SparseScratch {
     uint64_t* sorted_group_ranks = nullptr;
     void* sort_workspace = nullptr;
     size_t sort_workspace_bytes = 0;
+    // Optional pair KV-gather deduplication buffers (allocated when MTP + gathered KV are enabled).
+    int* group_slot = nullptr;     // [max_groups], -1 when idle
+    int* t1_gather_idx = nullptr;  // [budget + group - 1]
+    int* miss_src_ids = nullptr;   // [budget + group - 1]
+    int* miss_count = nullptr;     // [1]
+    int gathered_capacity = 0;     // capacity of gathered_k/v in token rows
+    int max_groups = 0;
 };
 
 struct Qwen4SparseSeqScratch {

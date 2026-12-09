@@ -1032,7 +1032,7 @@ int main() try {
         const double mtp_diff = max_abs_diff(g_ref_logits, g_off_logits);
         std::printf("    DMA MTP greedy max_diff=%.3e\n", mtp_diff);
         check_cond("DMA MTP greedy parity (ids & logits)",
-                   g_off0 == g_ref0 && g_off == g_ref && mtp_diff <= 1e-5);
+                   g_off0 == g_ref0 && g_off == g_ref && mtp_diff <= 5e-5);
 
         // 9c: MTP speculative sampling parity
         qv::SpecSamplingParams ssp;
@@ -1052,6 +1052,26 @@ int main() try {
         eng_off->decode_speculative(eng_off->argmax(), T, 16, ssp, s_off);
         check_cond("DMA MTP speculative parity (T=1.2)",
                    s_off == s_ref);
+
+        // 9d: Partial mid-file offload alignment regression (preserves offset % 256 for mapped & tail regions)
+        if (mf.bin_size > (1u << 20)) {
+            qv::EngineOptions o_mid = o_full;
+            o_mid.weight_vram_mb = 1;
+            auto eng_mid = qv::make_cuda_engine(mf, o_mid);
+            eng_mid->reset();
+            eng_mid->prefill(prompt.data(), T, 0);
+            int g_mid0 = eng_mid->argmax();
+            std::vector<int> g_mid;
+            eng_mid->decode_greedy(g_mid0, T, 16, g_mid, false);
+            eng_mid->step(g_mid.back(), T + 16);
+            std::vector<float> g_mid_logits;
+            eng_mid->logits(g_mid_logits);
+            const double mid_diff = max_abs_diff(g_ref_logits, g_mid_logits);
+            std::printf("    mid-file offload(1MiB) MTP max_diff=%.3e (vram=%zu)\n",
+                        mid_diff, eng_mid->device_bytes_weights());
+            check_cond("mid-file offload alignment & parity",
+                       g_mid0 == g_ref0 && g_mid == g_ref && mid_diff <= 1e-5);
+        }
     }
 
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);

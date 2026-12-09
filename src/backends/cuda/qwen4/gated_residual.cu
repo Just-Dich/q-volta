@@ -14,6 +14,83 @@ __device__ __forceinline__ float clamp_h(float x) {
     return fminf(fmaxf(x, -65504.0f), 65504.0f);
 }
 
+__global__ void scale_silu_xsum32(float* values, float* sums, int n, int streams) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float x = values[i] / streams;
+    const float v = x * sigmoid(x);
+    values[i] = v;
+    const float sm = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) sums[i >> 5] = sm;
+}
+
+__global__ void rmsnorm_streams_xsum(const float* input, const float* scale,
+                                     float* out, float* sums,
+                                     int streams, int hidden, float eps) {
+    __shared__ float reduction[32];
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const size_t s_off = size_t(s) * hidden;
+    const size_t offset = (size_t(t) * streams + s) * hidden;
+    const float* x = input + offset;
+    float ss = 0.0f;
+    if ((hidden & 3) == 0) {
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const int n4 = hidden >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 v = x4[i];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float v = x[i];
+            ss += v * v;
+        }
+    }
+    const float r = rsqrtf(block_sum(ss, reduction) / hidden + eps);
+    float* yf = out + offset;
+    float* sf = sums + (offset >> 5);
+    const int n_chunks = hidden >> 5;
+    const int wid = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int n_warps = blockDim.x >> 5;
+    for (int c = wid; c < n_chunks; c += n_warps) {
+        const int i = (c << 5) + lane;
+        const float v = x[i] * r * scale[s_off + i];
+        yf[i] = v;
+        const float sm = warp_sum(v);
+        if (lane == 0) sf[c] = sm;
+    }
+}
+
+__global__ void injection_gates_seq(const float* weights, const float* normalized, float* gates,
+                                    int streams, int features) {
+    __shared__ float reduction[32];
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const float* row = weights + size_t(s) * features;
+    const float* x = normalized + size_t(t) * features;
+    float sum = 0.0f;
+    if ((features & 3) == 0) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const float4* x4 = reinterpret_cast<const float4*>(x);
+        const int n4 = features >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 a = row4[i];
+            const float4 b = x4[i];
+            sum += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+    } else {
+        for (int i = threadIdx.x; i < features; i += blockDim.x) {
+            sum += row[i] * x[i];
+        }
+    }
+    const float dot = block_sum(sum, reduction);
+    if (threadIdx.x == 0) {
+        gates[size_t(t) * streams + s] = 2.0f * sigmoid(dot / streams);
+    }
+}
+
 __global__ void scale_silu(float* values, int n, int streams) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -84,20 +161,6 @@ __global__ void mix_streams_seq(const float* normalized, const float* logits,
     if (mixed_h) mixed_h[size_t(t) * hidden + i] = __float2half_rn(clamp_h(y));
 }
 
-__global__ void injection_gates(const float* weights, const float* normalized, float* gates,
-                                int streams, int features) {
-    __shared__ float reduction[32];
-    const float* row = weights + size_t(blockIdx.x) * features;
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < features; i += blockDim.x) {
-        sum += row[i] * normalized[i];
-    }
-    const float dot = block_sum(sum, reduction);
-    if (threadIdx.x == 0) {
-        gates[blockIdx.x] = 2.0f * sigmoid(dot / streams);
-    }
-}
-
 __global__ void apply_inject_gate(float* gates, int n, int streams) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -130,19 +193,30 @@ void qwen4_mix_residual(const Qwen4GatedResidualWeights& w, const Qwen4GatedResi
                         int streams, int hidden, float eps, cudaStream_t stream) {
     constexpr int threads = 256;
     const int features = streams * hidden;
-    for (int i = 0; i < streams; ++i) {
-        const int offset = i * hidden;
-        rmsnorm(input + offset, w.norm_scale + offset, tmp.normalized + offset,
-                tmp.sums + offset / 32, hidden, eps, stream);
+    if ((hidden & 31) == 0) {
+        rmsnorm_streams_xsum<<<dim3(streams, 1), threads, 0, stream>>>(
+            input, w.norm_scale, tmp.normalized, tmp.sums, streams, hidden, eps);
+    } else {
+        for (int i = 0; i < streams; ++i) {
+            const int offset = i * hidden;
+            rmsnorm(input + offset, w.norm_scale + offset, tmp.normalized + offset,
+                    tmp.sums + offset / 32, hidden, eps, stream);
+        }
     }
     gemv_q(w.down, tmp.normalized, tmp.sums, tmp.lowrank, nullptr, stream);
-    scale_silu<<<(w.down.N + threads - 1) / threads, threads, 0, stream>>>(tmp.lowrank, w.down.N, streams);
-    xsum32(tmp.lowrank, tmp.sums, w.down.N, stream);
+    if ((w.down.N & 31) == 0) {
+        scale_silu_xsum32<<<(w.down.N + threads - 1) / threads, threads, 0, stream>>>(
+            tmp.lowrank, tmp.sums, w.down.N, streams);
+    } else {
+        scale_silu<<<(w.down.N + threads - 1) / threads, threads, 0, stream>>>(tmp.lowrank, w.down.N, streams);
+        xsum32(tmp.lowrank, tmp.sums, w.down.N, stream);
+    }
     gemv_q(w.up, tmp.lowrank, tmp.sums, tmp.mix_logits, nullptr, stream);
     mix_streams<<<(hidden + threads - 1) / threads, threads, 0, stream>>>(
         tmp.normalized, tmp.mix_logits, mixed, streams, hidden);
-    if (w.inject) {
-        injection_gates<<<streams, threads, 0, stream>>>(w.inject, tmp.normalized, injection, streams, features);
+    if (w.inject && injection) {
+        injection_gates_seq<<<dim3(streams, 1), threads, 0, stream>>>(
+            w.inject, tmp.normalized, injection, streams, features);
     }
 }
 
@@ -151,24 +225,34 @@ void qwen4_mix_residual_pair(const Qwen4GatedResidualWeights& w, const Qwen4Gate
                              int streams, int hidden, float eps, cudaStream_t stream) {
     constexpr int threads = 256;
     const int features = streams * hidden;
-    for (int t = 0; t < 2; ++t) {
-        for (int i = 0; i < streams; ++i) {
-            const int off = t * features + i * hidden;
-            rmsnorm(input + off, w.norm_scale + i * hidden, tmp.normalized + off,
-                    tmp.sums + off / 32, hidden, eps, stream);
+    if ((hidden & 31) == 0) {
+        rmsnorm_streams_xsum<<<dim3(streams, 2), threads, 0, stream>>>(
+            input, w.norm_scale, tmp.normalized, tmp.sums, streams, hidden, eps);
+    } else {
+        for (int t = 0; t < 2; ++t) {
+            for (int i = 0; i < streams; ++i) {
+                const int off = t * features + i * hidden;
+                rmsnorm(input + off, w.norm_scale + i * hidden, tmp.normalized + off,
+                        tmp.sums + off / 32, hidden, eps, stream);
+            }
         }
     }
     gemv_q_pair(w.down, tmp.normalized, tmp.sums, tmp.lowrank,
                 tmp.normalized + features, tmp.sums + features / 32, tmp.lowrank + w.down.N, stream);
-    scale_silu<<<(2 * w.down.N + threads - 1) / threads, threads, 0, stream>>>(tmp.lowrank, 2 * w.down.N, streams);
-    xsum32(tmp.lowrank, tmp.sums, 2 * w.down.N, stream);
+    if ((w.down.N & 31) == 0) {
+        scale_silu_xsum32<<<(2 * w.down.N + threads - 1) / threads, threads, 0, stream>>>(
+            tmp.lowrank, tmp.sums, 2 * w.down.N, streams);
+    } else {
+        scale_silu<<<(2 * w.down.N + threads - 1) / threads, threads, 0, stream>>>(tmp.lowrank, 2 * w.down.N, streams);
+        xsum32(tmp.lowrank, tmp.sums, 2 * w.down.N, stream);
+    }
     gemv_q_pair(w.up, tmp.lowrank, tmp.sums, tmp.mix_logits,
                 tmp.lowrank + w.down.N, tmp.sums + w.down.N / 32, tmp.mix_logits + features, stream);
     mix_streams_seq<<<dim3((hidden + threads - 1) / threads, 2), threads, 0, stream>>>(
         tmp.normalized, tmp.mix_logits, mixed, nullptr, streams, hidden);
     if (w.inject && injection) {
-        injection_gates<<<streams, threads, 0, stream>>>(w.inject, tmp.normalized, injection, streams, features);
-        injection_gates<<<streams, threads, 0, stream>>>(w.inject, tmp.normalized + features, injection + streams, streams, features);
+        injection_gates_seq<<<dim3(streams, 2), threads, 0, stream>>>(
+            w.inject, tmp.normalized, injection, streams, features);
     }
 }
 

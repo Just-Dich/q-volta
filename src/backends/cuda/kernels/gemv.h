@@ -10,6 +10,12 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
 // Two independent vectors using the same matrix and projection arithmetic per vector.
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream);
+// Grouped MoE quantized GEMV across up to max_tasks experts in a single launch.
+// task_exp[t] < 0 skips task t; task_mode == nullptr uses single-token mode (x0/sum0 -> y0[t]).
+void gemv_q_moe_grouped(const QMat& W_base, const int* task_exp, const int* task_mode, int max_tasks,
+                        const float* x0, const float* sum0, float* y0,
+                        const float* x1, const float* sum1, float* y1,
+                        int x_stride_t, int sum_stride_t, cudaStream_t stream);
 void xsum32(const float* x, float* out, int K, cudaStream_t s);
 void gemv_f16(const DMat16& W, const float* x, float* y, cudaStream_t s);
 void gemv_f16_dual(const DMat16& A, const DMat16& B, const float* x, float* ya, float* yb, cudaStream_t s,

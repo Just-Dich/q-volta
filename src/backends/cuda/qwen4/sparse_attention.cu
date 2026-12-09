@@ -78,18 +78,31 @@ __device__ __forceinline__ void store_quant_group(float val, uint8_t* row, int k
 }
 
 template <Qwen4KvFmt FMT>
-__device__ __forceinline__ __half load_quant_elem(const uint8_t* row, int kv_width, int g, int lane) {
+__device__ __forceinline__ __half load_quant_elem_sm(const uint8_t* row, int kv_width, int g, int lane, __half2 sm) {
     if constexpr (FMT == Qwen4KvFmt::Fp16) {
         return reinterpret_cast<const __half*>(row)[size_t(g) * 32 + lane];
     } else if constexpr (FMT == Qwen4KvFmt::Int8) {
         const float q = float(row[size_t(g) * 32 + lane]);
-        const __half2 sm = reinterpret_cast<const __half2*>(row + kv_width)[g];
         return __float2half_rn(q * __low2float(sm) + __high2float(sm));
     } else {
-        const uint8_t b = row[size_t(g) * 16 + (lane & 15)];
+        uint8_t b = 0;
+        if (lane < 16) b = row[size_t(g) * 16 + lane];
+        b = static_cast<uint8_t>(__shfl_sync(0xffffffffu, int(b), lane & 15));
         const float q = float((lane < 16) ? (b & 0x0Fu) : (b >> 4));
-        const __half2 sm = reinterpret_cast<const __half2*>(row + kv_width / 2)[g];
         return __float2half_rn(q * __low2float(sm) + __high2float(sm));
+    }
+}
+
+template <Qwen4KvFmt FMT>
+__device__ __forceinline__ __half load_quant_elem(const uint8_t* row, int kv_width, int g, int lane) {
+    if constexpr (FMT == Qwen4KvFmt::Fp16) {
+        return reinterpret_cast<const __half*>(row)[size_t(g) * 32 + lane];
+    } else if constexpr (FMT == Qwen4KvFmt::Int8) {
+        const __half2 sm = reinterpret_cast<const __half2*>(row + kv_width)[g];
+        return load_quant_elem_sm<FMT>(row, kv_width, g, lane, sm);
+    } else {
+        const __half2 sm = reinterpret_cast<const __half2*>(row + kv_width / 2)[g];
+        return load_quant_elem_sm<FMT>(row, kv_width, g, lane, sm);
     }
 }
 
@@ -313,12 +326,65 @@ __global__ void expand_selected(const uint64_t* ranks, int* selected, int full_c
     }
 }
 
+__global__ void mark_selected_groups_from_ids(const int* selected, int* group_slot, int keep, int group_size) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < keep) {
+        const int g = selected[size_t(k) * group_size] / group_size;
+        group_slot[g] = k;
+    }
+}
+
+__global__ void unmark_selected_groups_from_ids(const int* selected, int* group_slot, int keep, int group_size) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k < keep) {
+        const int g = selected[size_t(k) * group_size] / group_size;
+        group_slot[g] = -1;
+    }
+}
+
+__global__ void diff_selected_t1(const uint64_t* sorted_ranks_t1, const int* group_slot,
+                                 int* t1_gather_idx, int* miss_src_ids, int* miss_count,
+                                 int keep, int group_size, int count0) {
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= keep) return;
+    const int g = int(UINT32_MAX - uint32_t(sorted_ranks_t1[k]));
+    const int old_k = group_slot[g];
+    const int dst_off = k * group_size;
+    if (old_k >= 0) {
+        const int old_off = old_k * group_size;
+        for (int r = 0; r < group_size; ++r) {
+            t1_gather_idx[dst_off + r] = old_off + r;
+        }
+    } else {
+        const int base = atomicAdd(miss_count, group_size);
+        const int src_off = g * group_size;
+        for (int r = 0; r < group_size; ++r) {
+            miss_src_ids[base + r] = src_off + r;
+            t1_gather_idx[dst_off + r] = count0 + base + r;
+        }
+    }
+}
+
+__global__ void append_tail_t1(int* t1_gather_idx, int* miss_src_ids, int* miss_count,
+                               int full_count, int count1, int tail_src_base, int count0) {
+    if (threadIdx.x != 0) return;
+    const int rem = count1 - full_count;
+    if (rem <= 0) return;
+    const int base = atomicAdd(miss_count, rem);
+    for (int r = 0; r < rem; ++r) {
+        miss_src_ids[base + r] = tail_src_base + r;
+        t1_gather_idx[full_count + r] = count0 + base + r;
+    }
+}
+
 // Copy each selected host row once, dequantizing quantized K/V on the fly.
 // All query heads then reuse the GPU-resident fp16 row.
 __global__ void gather_kv(const __half* keys, const __half* values, const int* ids,
-                          __half* gathered_k, __half* gathered_v, int width) {
+                          __half* gathered_k, __half* gathered_v, int width,
+                          const int* miss_count = nullptr, int dst_offset = 0) {
+    if (miss_count && blockIdx.x >= *miss_count) return;
     const size_t source = size_t(ids ? ids[blockIdx.x] : blockIdx.x) * width;
-    const size_t target = size_t(blockIdx.x) * width;
+    const size_t target = size_t(dst_offset + blockIdx.x) * width;
     for (int i = threadIdx.x; i < width; i += blockDim.x) {
         gathered_k[target + i] = keys[source + i];
         gathered_v[target + i] = values[source + i];
@@ -328,20 +394,43 @@ __global__ void gather_kv(const __half* keys, const __half* values, const int* i
 template <Qwen4KvFmt KF, Qwen4KvFmt VF>
 __global__ void gather_kv_quant(const uint8_t* keys, const uint8_t* values, const int* ids,
                                 __half* gathered_k, __half* gathered_v, int kv_width,
-                                size_t k_row_bytes, size_t v_row_bytes) {
+                                size_t k_row_bytes, size_t v_row_bytes,
+                                const int* miss_count = nullptr, int dst_offset = 0) {
+    if (miss_count && blockIdx.x >= *miss_count) return;
+    __shared__ __half2 sm_k[64];
+    __shared__ __half2 sm_v[64];
     const int tok = blockIdx.x;
     const int src_tok = ids ? ids[tok] : tok;
     const uint8_t* k_row = keys + size_t(src_tok) * k_row_bytes;
     const uint8_t* v_row = values + size_t(src_tok) * v_row_bytes;
-    __half* gk_row = gathered_k + size_t(tok) * kv_width;
-    __half* gv_row = gathered_v + size_t(tok) * kv_width;
     const int n_groups = kv_width / 32;
+    const bool use_smem = (n_groups <= 64);
+    if (use_smem) {
+        if constexpr (KF == Qwen4KvFmt::Int8) {
+            if (threadIdx.x < n_groups) sm_k[threadIdx.x] = reinterpret_cast<const __half2*>(k_row + kv_width)[threadIdx.x];
+        } else if constexpr (KF == Qwen4KvFmt::Int4) {
+            if (threadIdx.x < n_groups) sm_k[threadIdx.x] = reinterpret_cast<const __half2*>(k_row + kv_width / 2)[threadIdx.x];
+        }
+        if constexpr (VF == Qwen4KvFmt::Int8) {
+            if (threadIdx.x < n_groups) sm_v[threadIdx.x] = reinterpret_cast<const __half2*>(v_row + kv_width)[threadIdx.x];
+        } else if constexpr (VF == Qwen4KvFmt::Int4) {
+            if (threadIdx.x < n_groups) sm_v[threadIdx.x] = reinterpret_cast<const __half2*>(v_row + kv_width / 2)[threadIdx.x];
+        }
+        __syncthreads();
+    }
+    __half* gk_row = gathered_k + size_t(dst_offset + tok) * kv_width;
+    __half* gv_row = gathered_v + size_t(dst_offset + tok) * kv_width;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int num_warps = blockDim.x >> 5;
     for (int g = warp; g < n_groups; g += num_warps) {
-        gk_row[size_t(g) * 32 + lane] = load_quant_elem<KF>(k_row, kv_width, g, lane);
-        gv_row[size_t(g) * 32 + lane] = load_quant_elem<VF>(v_row, kv_width, g, lane);
+        if (use_smem) {
+            gk_row[size_t(g) * 32 + lane] = load_quant_elem_sm<KF>(k_row, kv_width, g, lane, sm_k[g]);
+            gv_row[size_t(g) * 32 + lane] = load_quant_elem_sm<VF>(v_row, kv_width, g, lane, sm_v[g]);
+        } else {
+            gk_row[size_t(g) * 32 + lane] = load_quant_elem<KF>(k_row, kv_width, g, lane);
+            gv_row[size_t(g) * 32 + lane] = load_quant_elem<VF>(v_row, kv_width, g, lane);
+        }
     }
 }
 
@@ -349,45 +438,47 @@ template <Qwen4KvFmt KF>
 void launch_gather_kv_v(const uint8_t* keys, const uint8_t* values, const int* ids,
                         __half* gathered_k, __half* gathered_v, int count, int kv_width,
                         size_t k_row_bytes, size_t v_row_bytes, Qwen4KvFmt v_fmt,
-                        cudaStream_t stream) {
+                        cudaStream_t stream, const int* miss_count, int dst_offset) {
     constexpr int threads = 256;
     switch (v_fmt) {
         case Qwen4KvFmt::Fp16:
             gather_kv_quant<KF, Qwen4KvFmt::Fp16><<<count, threads, 0, stream>>>(
-                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes);
+                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes, miss_count, dst_offset);
             return;
         case Qwen4KvFmt::Int8:
             gather_kv_quant<KF, Qwen4KvFmt::Int8><<<count, threads, 0, stream>>>(
-                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes);
+                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes, miss_count, dst_offset);
             return;
         case Qwen4KvFmt::Int4:
             gather_kv_quant<KF, Qwen4KvFmt::Int4><<<count, threads, 0, stream>>>(
-                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes);
+                keys, values, ids, gathered_k, gathered_v, kv_width, k_row_bytes, v_row_bytes, miss_count, dst_offset);
             return;
     }
 }
 
 void launch_gather_kv(const uint8_t* keys, const uint8_t* values, const int* ids,
                       __half* gathered_k, __half* gathered_v, int count, int kv_width,
-                      Qwen4KvFmt k_fmt, Qwen4KvFmt v_fmt, cudaStream_t stream) {
+                      Qwen4KvFmt k_fmt, Qwen4KvFmt v_fmt, cudaStream_t stream,
+                      const int* miss_count = nullptr, int dst_offset = 0) {
     constexpr int threads = 256;
+    if (count <= 0) return;
     if (k_fmt == Qwen4KvFmt::Fp16 && v_fmt == Qwen4KvFmt::Fp16) {
         gather_kv<<<count, threads, 0, stream>>>(
             reinterpret_cast<const __half*>(keys), reinterpret_cast<const __half*>(values),
-            ids, gathered_k, gathered_v, kv_width);
+            ids, gathered_k, gathered_v, kv_width, miss_count, dst_offset);
         return;
     }
     const size_t k_row_bytes = qwen4_kv_row_bytes(kv_width, k_fmt);
     const size_t v_row_bytes = qwen4_kv_row_bytes(kv_width, v_fmt);
     switch (k_fmt) {
         case Qwen4KvFmt::Fp16:
-            launch_gather_kv_v<Qwen4KvFmt::Fp16>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream);
+            launch_gather_kv_v<Qwen4KvFmt::Fp16>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream, miss_count, dst_offset);
             return;
         case Qwen4KvFmt::Int8:
-            launch_gather_kv_v<Qwen4KvFmt::Int8>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream);
+            launch_gather_kv_v<Qwen4KvFmt::Int8>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream, miss_count, dst_offset);
             return;
         case Qwen4KvFmt::Int4:
-            launch_gather_kv_v<Qwen4KvFmt::Int4>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream);
+            launch_gather_kv_v<Qwen4KvFmt::Int4>(keys, values, ids, gathered_k, gathered_v, count, kv_width, k_row_bytes, v_row_bytes, v_fmt, stream, miss_count, dst_offset);
             return;
     }
 }
@@ -471,6 +562,31 @@ void launch_store_kv_seq(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w
     }
 }
 
+__global__ void score_tokens_fast(const float* q, const __half* keys, const int* ids,
+                                   float* scores, Qwen4SparseConfig c, int count) {
+    __shared__ float sq[256];
+    const int head = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (threadIdx.x < c.head_dim) {
+        sq[threadIdx.x] = q[size_t(head) * c.head_dim + threadIdx.x];
+    }
+    __syncthreads();
+    const int idx = blockIdx.x * 8 + warp;
+    if (idx >= count) return;
+    const int token = ids ? ids[idx] : idx;
+    const int kv = head / (c.heads / c.kv_heads);
+    const __half* key = keys + (size_t(token) * c.kv_heads + kv) * c.head_dim;
+    float dot = 0.0f;
+    for (int i = lane; i < c.head_dim; i += 32) {
+        dot += sq[i] * __half2float(__ldg(key + i));
+    }
+    dot = warp_sum(dot);
+    if (lane == 0) {
+        scores[size_t(head) * count + idx] = dot * rsqrtf(float(c.head_dim));
+    }
+}
+
 __global__ void score_tokens(const float* q, const __half* keys, const int* ids,
                              float* scores, Qwen4SparseConfig c, int count) {
     __shared__ float reduction[32];
@@ -486,6 +602,17 @@ __global__ void score_tokens(const float* q, const __half* keys, const int* ids,
     }
 }
 
+void launch_score_tokens(const float* q_norm, const __half* keys, const int* ids,
+                         float* logits, Qwen4SparseConfig c, int count, cudaStream_t stream) {
+    if (c.head_dim <= 256) {
+        score_tokens_fast<<<dim3((count + 7) / 8, c.heads), 256, 0, stream>>>(
+            q_norm, keys, ids, logits, c, count);
+    } else {
+        score_tokens<<<dim3(count, c.heads), 256, 0, stream>>>(
+            q_norm, keys, ids, logits, c, count);
+    }
+}
+
 template <bool TO_HALF>
 __global__ void combine_tokens_impl(float* scores, const __half* values, const int* ids,
                                     const float* projected_q, void* mixed_raw, Qwen4SparseConfig c, int count) {
@@ -493,10 +620,22 @@ __global__ void combine_tokens_impl(float* scores, const __half* values, const i
     __shared__ float factors[2];
     const int head = blockIdx.x;
     float* row = scores + size_t(head) * count;
+    float local_max = -INFINITY;
+    for (int i = threadIdx.x; i < count; i += blockDim.x) {
+        local_max = fmaxf(local_max, row[i]);
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, o));
+    }
+    if ((threadIdx.x & 31) == 0) {
+        reduction[threadIdx.x >> 5] = local_max;
+    }
+    __syncthreads();
     if (threadIdx.x == 0) {
-        float maximum = row[0];
-        for (int i = 1; i < count; ++i) {
-            maximum = fmaxf(maximum, row[i]);
+        float maximum = -INFINITY;
+        const int nw = blockDim.x >> 5;
+        for (int w = 0; w < nw; ++w) {
+            maximum = fmaxf(maximum, reduction[w]);
         }
         factors[0] = maximum;
     }
@@ -518,7 +657,7 @@ __global__ void combine_tokens_impl(float* scores, const __half* values, const i
         float result = 0.0f;
         for (int i = 0; i < count; ++i) {
             const int token = ids ? ids[i] : i;
-            result += row[i] * __half2float(values[(size_t(token) * c.kv_heads + kv) * c.head_dim + d]);
+            result += row[i] * __half2float(__ldg(&values[(size_t(token) * c.kv_heads + kv) * c.head_dim + d]));
         }
         const float gate = projected_q[(2 * head + 1) * c.head_dim + d];
         const float val = result * factors[1] / (1.0f + expf(-gate));
@@ -578,7 +717,7 @@ void attend_sparse_token(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w
         keys = reinterpret_cast<const __half*>(state.k);
         values = reinterpret_cast<const __half*>(state.v);
     }
-    score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(q_norm, keys, ids, tmp.logits, c, count);
+    launch_score_tokens(q_norm, keys, ids, tmp.logits, c, count, stream);
     combine_tokens_f(tmp.logits, values, ids, q_proj, mixed_out, c, count, stream);
 }
 
@@ -667,6 +806,18 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
     gemv_q_pair(w.index_qk, input, pair_tmp.sums, pair_tmp.index_qk,
                 input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.index_qk + idx_n, stream);
 
+    const int keep = c.budget / c.group;
+    const int groups0 = (pos0 + 1) / c.group;
+    const int groups1 = (pos0 + 2) / c.group;
+    const int count0 = (groups0 > keep) ? (keep * c.group + (pos0 + 1) % c.group) : (pos0 + 1);
+    const int count1 = (groups1 > keep) ? (keep * c.group + (pos0 + 2) % c.group) : (pos0 + 2);
+    const bool short_dedup = single_tmp.gathered_k && groups0 <= keep && groups1 <= keep &&
+                             single_tmp.gathered_capacity >= count1;
+    const bool long_dedup = single_tmp.gathered_k && single_tmp.group_slot &&
+                            groups0 > keep && groups1 > keep &&
+                            groups1 <= single_tmp.max_groups &&
+                            single_tmp.gathered_capacity >= count0 + count1;
+
     for (int t = 0; t < 2; ++t) {
         const int pos = pos0 + t;
         const float* q_t = pair_tmp.q + size_t(t) * q_n;
@@ -685,7 +836,55 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
             QV_CUDA_CHECK(cudaMemcpyAsync(snap_index_sum, state.index_sum, size_t(c.index_dim) * sizeof(float),
                                           cudaMemcpyDeviceToDevice, stream));
         }
-        attend_sparse_token(c, w, state, single_tmp, q_t, qnorm_t, iqk_t, mixed_t, pos, rope_offset, stream);
+
+        if (t == 0) {
+            attend_sparse_token(c, w, state, single_tmp, q_t, qnorm_t, iqk_t, mixed_t, pos, rope_offset, stream);
+            if (long_dedup) {
+                mark_selected_groups_from_ids<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+                    single_tmp.selected, single_tmp.group_slot, keep, c.group);
+            }
+        } else if (short_dedup) {
+            const size_t k_row_bytes = qwen4_kv_row_bytes(kv_width, state.k_fmt);
+            const size_t v_row_bytes = qwen4_kv_row_bytes(kv_width, state.v_fmt);
+            launch_gather_kv(state.k + size_t(pos) * k_row_bytes,
+                             state.v + size_t(pos) * v_row_bytes,
+                             nullptr,
+                             single_tmp.gathered_k + size_t(pos) * kv_width,
+                             single_tmp.gathered_v + size_t(pos) * kv_width,
+                             1, kv_width, state.k_fmt, state.v_fmt, stream);
+            launch_score_tokens(qnorm_t, single_tmp.gathered_k, nullptr, single_tmp.logits, c, count1, stream);
+            combine_tokens_f(single_tmp.logits, single_tmp.gathered_v, nullptr, q_t, mixed_t, c, count1, stream);
+        } else if (long_dedup) {
+            normalize_projected<<<c.index_heads, threads, 0, stream>>>(
+                iqk_t, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, single_tmp.index_q_norm, nullptr);
+            score_groups<<<(groups1 + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
+                single_tmp.index_q_norm, state.index_keys, single_tmp.group_ranks, c, groups1);
+            size_t workspace_bytes = single_tmp.sort_workspace_bytes;
+            QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
+                single_tmp.sort_workspace, workspace_bytes, single_tmp.group_ranks, single_tmp.sorted_group_ranks,
+                groups1, 0, 64, stream));
+            QV_CUDA_CHECK(cudaMemsetAsync(single_tmp.miss_count, 0, sizeof(int), stream));
+            diff_selected_t1<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+                single_tmp.sorted_group_ranks, single_tmp.group_slot, single_tmp.t1_gather_idx,
+                single_tmp.miss_src_ids, single_tmp.miss_count, keep, c.group, count0);
+            const int full_count1 = keep * c.group;
+            if (count1 > full_count1) {
+                append_tail_t1<<<1, 32, 0, stream>>>(
+                    single_tmp.t1_gather_idx, single_tmp.miss_src_ids, single_tmp.miss_count,
+                    full_count1, count1, groups1 * c.group, count0);
+            }
+            launch_gather_kv(state.k, state.v, single_tmp.miss_src_ids,
+                             single_tmp.gathered_k, single_tmp.gathered_v, count1, kv_width,
+                             state.k_fmt, state.v_fmt, stream, single_tmp.miss_count, count0);
+            launch_score_tokens(qnorm_t, single_tmp.gathered_k, single_tmp.t1_gather_idx,
+                                single_tmp.logits, c, count1, stream);
+            combine_tokens_f(single_tmp.logits, single_tmp.gathered_v, single_tmp.t1_gather_idx,
+                             q_t, mixed_t, c, count1, stream);
+            unmark_selected_groups_from_ids<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+                single_tmp.selected, single_tmp.group_slot, keep, c.group);
+        } else {
+            attend_sparse_token(c, w, state, single_tmp, q_t, qnorm_t, iqk_t, mixed_t, pos, rope_offset, stream);
+        }
     }
 
     xsum32(pair_tmp.mixed, pair_tmp.sums, 2 * a, stream);

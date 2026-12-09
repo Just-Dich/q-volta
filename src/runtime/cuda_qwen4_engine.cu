@@ -326,6 +326,8 @@ public:
         for (auto ev : prof_events_) {
             if (ev) cudaEventDestroy(ev);
         }
+        if (ple_tmp_.upload_done) cudaEventDestroy(ple_tmp_.upload_done);
+        if (v_ple_tmp_.upload_done) cudaEventDestroy(v_ple_tmp_.upload_done);
         lp_.destroy();
     }
 
@@ -938,6 +940,7 @@ private:
         uint8_t* mapped = nullptr;
         uint8_t* host = nullptr;
         size_t host_begin = 0, host_end = 0;
+        size_t mapped_pad = 0, tail_dev_off = 0;
         size_t device_bytes = 0, host_bytes = 0;
 
         bool is_host(size_t offset) const {
@@ -945,13 +948,13 @@ private:
         }
 
         const uint8_t* host_at(size_t offset) const {
-            return (host && is_host(offset)) ? (host + (offset - host_begin)) : nullptr;
+            return (host && is_host(offset)) ? (host + mapped_pad + (offset - host_begin)) : nullptr;
         }
 
         uint8_t* at(size_t offset) const {
             if (offset < host_begin) return device + offset;
-            if (offset < host_end) return mapped + (offset - host_begin);
-            return device + host_begin + (offset - host_end);
+            if (offset < host_end) return mapped + mapped_pad + (offset - host_begin);
+            return device + tail_dev_off + (offset - host_end);
         }
     };
     WeightFile file_;
@@ -987,6 +990,7 @@ private:
     std::vector<int32_t> snap_ngram_;
     int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0;
     Qwen4MoeDma moe_dma_{};
+    Qwen4MoeGpuRoute moe_gpu_{};
 
     struct LayerProfIdx {
         size_t start = 0, ple = 0, amix = 0, attn = 0, mmix = 0, moe = 0, inj = 0;
@@ -1233,17 +1237,24 @@ private:
             move_to_boundary(host_end, true);
         }
         const size_t host_bytes = host_end - host_begin;
+        const size_t tail_bytes = model.bin_size - host_end;
+        const size_t mapped_pad = host_bytes ? (host_begin & size_t(255)) : 0;
+        const size_t tail_dev_off = tail_bytes ? (align256(host_begin) + (host_end & size_t(255))) : host_begin;
         const size_t device_bytes = model.bin_size - host_bytes;
+        const size_t device_alloc = tail_dev_off + tail_bytes;
+        const size_t host_alloc = host_bytes + mapped_pad;
         file_ = {};
         file_.host_begin = host_begin;
         file_.host_end = host_end;
+        file_.mapped_pad = mapped_pad;
+        file_.tail_dev_off = tail_dev_off;
         file_.device_bytes = device_bytes;
         file_.host_bytes = host_bytes;
-        file_.device = weights_.alloc<uint8_t>(device_bytes);
+        file_.device = weights_.alloc<uint8_t>(device_alloc);
         uint8_t* host = nullptr;
-        if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_bytes, &host);
+        if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_alloc, &host);
         file_.host = host;
-        std::vector<char> chunk(std::min<size_t>(device_bytes, 32u << 20));
+        std::vector<char> chunk(std::min<size_t>(std::max(host_begin, tail_bytes), 32u << 20));
         size_t file_off = 0;
         auto upload = [&](size_t bytes, uint8_t* destination) {
             while (bytes) {
@@ -1262,7 +1273,7 @@ private:
         upload(host_begin, file_.device);
         if (host_bytes) {
             size_t rem = host_bytes;
-            uint8_t* dst = host;
+            uint8_t* dst = host + mapped_pad;
             while (rem) {
                 const size_t count = std::min<size_t>(32u << 20, rem);
                 if (!input.read(reinterpret_cast<char*>(dst), count))
@@ -1279,7 +1290,7 @@ private:
             std::fprintf(stderr, "%s: %zu MiB VRAM, %zu MiB mapped RAM\n",
                          label, device_bytes >> 20, host_bytes >> 20);
         }
-        if (host_end < model.bin_size) upload(model.bin_size - host_end, file_.device + host_begin);
+        if (tail_bytes) upload(tail_bytes, file_.device + tail_dev_off);
         input.close();
     }
 
@@ -1463,14 +1474,24 @@ private:
                        ff(a), ff(q.index_heads * q.index_dim), state_.alloc<int>(selected),
                        ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
         if (opt_.max_ctx >= 32768 || k_fmt_ != Qwen4KvFmt::Fp16 || v_fmt_ != Qwen4KvFmt::Fp16) {
-            sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(selected) * k);
-            sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(selected) * k);
+            const int gather_rows = opt_.mtp ? (2 * selected) : selected;
+            sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(gather_rows) * k);
+            sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(gather_rows) * k);
+            sparse_tmp_.gathered_capacity = gather_rows;
         }
         if (groups > q.index_budget / q.index_group) {
             sparse_tmp_.group_ranks = state_.alloc<uint64_t>(groups);
             sparse_tmp_.sorted_group_ranks = state_.alloc<uint64_t>(groups);
             sparse_tmp_.sort_workspace_bytes = qwen4_sparse_sort_workspace_size(groups);
             sparse_tmp_.sort_workspace = state_.alloc<unsigned char>(sparse_tmp_.sort_workspace_bytes);
+            if (opt_.mtp && sparse_tmp_.gathered_k) {
+                sparse_tmp_.group_slot = state_.alloc<int>(groups);
+                check(cudaMemsetAsync(sparse_tmp_.group_slot, 0xFF, size_t(groups) * sizeof(int), stream_.value));
+                sparse_tmp_.t1_gather_idx = state_.alloc<int>(selected);
+                sparse_tmp_.miss_src_ids = state_.alloc<int>(selected);
+                sparse_tmp_.miss_count = state_.alloc<int>(1);
+                sparse_tmp_.max_groups = groups;
+            }
         }
         if (opt_.mtp) {
             mtp_embedding_ = ff(h);
@@ -1494,6 +1515,7 @@ private:
                         ple_h_codes, ple_h_meta, max_codes_stride, max_meta_stride,
                         state_.alloc<uint32_t>((heads * max_codes_stride + 3) / 4),
                         state_.alloc<__half2>((heads * max_meta_stride + 3) / 4)};
+            check(cudaEventCreateWithFlags(&ple_tmp_.upload_done, cudaEventDisableTiming));
         }
 
         if (opt_.mtp) {
@@ -1539,6 +1561,7 @@ private:
                               v_ple_h_codes, v_ple_h_meta, max_codes_stride, max_meta_stride,
                               state_.alloc<uint32_t>((total_rows * max_codes_stride + 3) / 4),
                               state_.alloc<__half2>((total_rows * max_meta_stride + 3) / 4)};
+                check(cudaEventCreateWithFlags(&v_ple_tmp_.upload_done, cudaEventDisableTiming));
                 rows0_.resize(heads);
                 rows1_.resize(heads);
                 snap_ngram_.resize(size_t(ngram_len_));
@@ -1601,6 +1624,29 @@ private:
             const size_t total_dma_bytes = 2 * (max_gu_q + max_gu_sm + max_dn_q + max_dn_sm);
             std::fprintf(stderr, "Qwen4 MoE DMA staging: %.1f MiB VRAM (2 slots)\n",
                          double(total_dma_bytes) / (1024.0 * 1024.0));
+        }
+
+        if (q.experts <= 512 && q.topk <= 32 && (c.inter & 31) == 0) {
+            const int max_tasks = opt_.mtp ? (2 * q.topk) : q.topk;
+            moe_gpu_.max_tasks = max_tasks;
+            moe_gpu_.task_exp = state_.alloc<int>(max_tasks);
+            moe_gpu_.task_w0 = ff(max_tasks);
+            moe_gpu_.shared_scale = ff(2);
+            moe_gpu_.gu0 = ff(size_t(max_tasks) * 2 * c.inter);
+            moe_gpu_.act0 = ff(size_t(max_tasks) * c.inter);
+            moe_gpu_.as0 = ff(size_t(max_tasks) * (c.inter / 32));
+            moe_gpu_.dn0 = ff(size_t(max_tasks) * h);
+            moe_gpu_.shared_dn = ff(size_t(opt_.mtp ? 2 : 1) * h);
+            if (opt_.mtp) {
+                moe_gpu_.task_mode = state_.alloc<int>(max_tasks);
+                moe_gpu_.task_w1 = ff(max_tasks);
+                moe_gpu_.gu1 = ff(size_t(max_tasks) * 2 * c.inter);
+                moe_gpu_.act1 = ff(size_t(max_tasks) * c.inter);
+                moe_gpu_.as1 = ff(size_t(max_tasks) * (c.inter / 32));
+                moe_gpu_.dn1 = ff(size_t(max_tasks) * h);
+                v_moe_tmp_.gpu = &moe_gpu_;
+            }
+            moe_tmp_.gpu = &moe_gpu_;
         }
     }
 

@@ -35,6 +35,24 @@ struct Qwen4MoeDma {
     size_t down_sm_bytes = 0;
 };
 
+struct Qwen4MoeGpuRoute {
+    int max_tasks = 0;            // >= topk (T=1) or 2*topk (T=2)
+    int* task_exp = nullptr;      // [max_tasks]
+    int* task_mode = nullptr;     // [max_tasks] (0=t0, 1=t1, 2=pair)
+    float* task_w0 = nullptr;     // [max_tasks]
+    float* task_w1 = nullptr;     // [max_tasks]
+    float* shared_scale = nullptr;// [2]
+    float* gu0 = nullptr;         // [max_tasks * 2 * inter]
+    float* gu1 = nullptr;         // [max_tasks * 2 * inter] (null for T=1 only)
+    float* act0 = nullptr;        // [max_tasks * inter]
+    float* act1 = nullptr;        // [max_tasks * inter] (null for T=1 only)
+    float* as0 = nullptr;         // [max_tasks * (inter / 32)]
+    float* as1 = nullptr;         // [max_tasks * (inter / 32)] (null for T=1 only)
+    float* dn0 = nullptr;         // [max_tasks * hidden]
+    float* dn1 = nullptr;         // [max_tasks * hidden] (null for T=1 only)
+    float* shared_dn = nullptr;   // [2 * hidden]
+};
+
 struct Qwen4MoeScratch {
     float* logits;     // experts + 1
     float* gate_up;    // 2 * max(expert_width, shared_width)
@@ -43,6 +61,7 @@ struct Qwen4MoeScratch {
     float* input_sums; // hidden / 32
     float* act_sums;   // max(expert_width, shared_width) / 32
     Qwen4MoeDma* dma = nullptr;
+    Qwen4MoeGpuRoute* gpu = nullptr;
 };
 
 struct Qwen4MoeSeqScratch {

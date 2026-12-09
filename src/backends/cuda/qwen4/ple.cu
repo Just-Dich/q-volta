@@ -177,6 +177,7 @@ void qwen4_ple(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
         if (codes_stride > tmp.codes_stride || meta_stride > tmp.meta_stride) {
             staged = false;
         } else {
+            if (tmp.upload_done) QV_CUDA_CHECK(cudaEventSynchronize(tmp.upload_done));
             for (size_t i = 0; i < rows.size(); ++i) {
                 const auto row = table.row(rows[i]);
                 if (row.bits != uniform_bits || row.group != uniform_group ||
@@ -194,6 +195,7 @@ void qwen4_ple(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
                                       cudaMemcpyHostToDevice, stream));
         QV_CUDA_CHECK(cudaMemcpyAsync(tmp.dev_meta, tmp.host_meta, rows.size() * meta_stride,
                                       cudaMemcpyHostToDevice, stream));
+        if (tmp.upload_done) QV_CUDA_CHECK(cudaEventRecord(tmp.upload_done, stream));
         dequant_ple_kernel<false><<<dim3((width + threads - 1) / threads, unsigned(rows.size())), threads, 0, stream>>>(
             tmp.dev_codes, tmp.dev_meta, tmp.embedding, width, uniform_bits, uniform_group == 128 ? 7 : 6);
     } else {
@@ -261,6 +263,7 @@ void qwen4_ple_pair(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
         if (codes_stride > tmp.codes_stride || meta_stride > tmp.meta_stride) {
             staged = false;
         } else {
+            if (tmp.upload_done) QV_CUDA_CHECK(cudaEventSynchronize(tmp.upload_done));
             for (size_t i = 0; i < total_rows; ++i) {
                 const int64_t row_id = (i < heads) ? rows0[i] : rows1[i - heads];
                 const auto row = table.row(row_id);
@@ -279,6 +282,7 @@ void qwen4_ple_pair(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
                                       cudaMemcpyHostToDevice, stream));
         QV_CUDA_CHECK(cudaMemcpyAsync(tmp.dev_meta, tmp.host_meta, total_rows * meta_stride,
                                       cudaMemcpyHostToDevice, stream));
+        if (tmp.upload_done) QV_CUDA_CHECK(cudaEventRecord(tmp.upload_done, stream));
         dequant_ple_kernel<false><<<dim3((width + threads - 1) / threads, unsigned(total_rows)), threads, 0, stream>>>(
             tmp.dev_codes, tmp.dev_meta, tmp.embedding, width, uniform_bits, uniform_group == 128 ? 7 : 6);
     } else {
