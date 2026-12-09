@@ -1,6 +1,8 @@
 #include "qv/engine.h"
 
 #include "../backends/cuda/kernels/elementwise.h"
+#include "../backends/cuda/kernels/elementwise_seq.h"
+#include "../backends/cuda/kernels/linear_prefill.h"
 #include "../backends/cuda/qwen4/gated_residual.h"
 #include "../backends/cuda/qwen4/linear_attention.h"
 #include "../backends/cuda/qwen4/moe.h"
@@ -9,8 +11,10 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -41,6 +45,8 @@ public:
         T* p = nullptr;
         check(cudaMalloc(&p, count * sizeof(T)));
         try {
+            check(cudaMemset(p, 0, count * sizeof(T)));
+            check(cudaStreamSynchronize(0));
             allocations_.push_back(p);
         } catch (...) {
             cudaFree(p);
@@ -100,6 +106,46 @@ __global__ void add_embedding(float* residual, const float* embedding, int featu
     if (i < features) residual[i] += embedding[i % hidden];
 }
 
+__global__ void broadcast_streams_seq(const float* src, float* dst, int streams, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= hidden) return;
+    const float v = src[size_t(t) * hidden + i];
+    float* out = dst + size_t(t) * streams * hidden;
+    for (int s = 0; s < streams; ++s) {
+        out[size_t(s) * hidden + i] = v;
+    }
+}
+
+__global__ void gather_stream_slice(const float* prev_hidden, const float* pf_residual,
+                                    float* out_stream, int stream_idx, int streams,
+                                    int hidden, int pos0, int count_m) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (i >= hidden || m >= count_m) return;
+    const int features = streams * hidden;
+    const float* src = (pos0 > 0 && m == 0)
+        ? (prev_hidden + size_t(stream_idx) * hidden)
+        : (pf_residual + size_t(pos0 > 0 ? m - 1 : m) * features + size_t(stream_idx) * hidden);
+    out_stream[size_t(m) * hidden + i] = src[i];
+}
+
+__global__ void scatter_add_mtp_stream(const float* stream_in, const float* emb_in,
+                                       float* res_out, int stream_idx, int streams, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int m = blockIdx.y;
+    if (i >= hidden) return;
+    const int features = streams * hidden;
+    res_out[size_t(m) * features + size_t(stream_idx) * hidden + i] =
+        stream_in[size_t(m) * hidden + i] + emb_in[size_t(m) * hidden + i];
+}
+
+struct SparseHostView {
+    __half* k = nullptr;
+    __half* v = nullptr;
+    float* index_keys = nullptr;
+};
+
 struct Layer {
     bool sparse = false;
     bool ple = false;
@@ -113,6 +159,7 @@ struct Layer {
 struct LayerState {
     float *conv = nullptr, *recurrent = nullptr, *ple_history = nullptr;
     Qwen4SparseState qsa{};
+    SparseHostView qsa_host{};
 };
 
 struct Sequence {
@@ -125,6 +172,7 @@ struct Sequence {
     float* logits = nullptr;
     float* last_hidden = nullptr;
     Qwen4SparseState mtp_cache{};
+    SparseHostView mtp_host{};
     std::vector<LayerState> layers;
 };
 
@@ -180,6 +228,13 @@ public:
             }
         }
 
+        for (auto& layer : layers_) {
+            if (layer.sparse) ++n_sparse_;
+            else ++n_linear_;
+            if (layer.ple) ++n_ple_;
+        }
+        ngram_len_ = ngrams_ ? int(ngrams_->make_index().state().size()) : 0;
+
         for (int i = 0; i < opt_.n_seq; ++i) {
             sequences_.emplace_back(ngrams_.get());
             allocate_sequence(sequences_.back());
@@ -190,7 +245,10 @@ public:
         sync();
     }
 
-    ~CudaQwen4Engine() override { cudaStreamSynchronize(stream_.value); }
+    ~CudaQwen4Engine() override {
+        cudaStreamSynchronize(stream_.value);
+        lp_.destroy();
+    }
 
     int n_seq() const override { return opt_.n_seq; }
 
@@ -206,16 +264,34 @@ public:
             throw std::out_of_range("Qwen4 prefill exceeds context");
         }
         host_prefill_logits_.clear();
-        for (int i = 0; i < count; ++i) {
-            const bool dump = opt_.dump_hidden || bool(opt_.row_logits);
-            forward(tokens[i], pos + i, dump || i + 1 == count);
-            if (dump) {
-                logits(host_logits_);
-                if (opt_.row_logits) opt_.row_logits(pos + i, host_logits_.data());
-                if (opt_.dump_hidden) {
-                    host_prefill_logits_.insert(host_prefill_logits_.end(), host_logits_.begin(), host_logits_.end());
+        if (count == 0) return;
+
+        const bool single_step = count == 1 || opt_.dump_hidden || bool(opt_.row_logits) || !batch_prefill_enabled();
+        if (!single_step) ensure_prefill_buffers();
+        if (single_step || pf_chunk_ < 2) {
+            for (int i = 0; i < count; ++i) {
+                const bool dump = opt_.dump_hidden || bool(opt_.row_logits);
+                forward(tokens[i], pos + i, dump || i + 1 == count);
+                if (dump) {
+                    logits(host_logits_);
+                    if (opt_.row_logits) opt_.row_logits(pos + i, host_logits_.data());
+                    if (opt_.dump_hidden) {
+                        host_prefill_logits_.insert(host_prefill_logits_.end(), host_logits_.begin(), host_logits_.end());
+                    }
                 }
             }
+            return;
+        }
+
+        for (int off = 0; off < count;) {
+            const int n = std::min(pf_chunk_, count - off);
+            const bool last = (off + n == count);
+            if (n == 1) {
+                forward(tokens[off], pos + off, last);
+            } else {
+                prefill_chunk(tokens + off, n, pos + off, last);
+            }
+            off += n;
         }
     }
 
@@ -288,7 +364,224 @@ public:
     const std::vector<float>& logits_dump() const override { return host_prefill_logits_; }
     void sync() override { check(cudaStreamSynchronize(stream_.value)); }
     size_t device_bytes_weights() const override { return weights_.bytes(); }
-    size_t device_bytes_state() const override { return state_.bytes(); }
+    size_t device_bytes_state() const override { return state_.bytes() + pf_storage_.bytes(); }
+
+    bool has_checkpoint() const override { return true; }
+
+    size_t checkpoint_bytes() const override {
+        return sizeof(Q4CkptHdr) + l1_payload_bytes();
+    }
+
+    bool save_checkpoint(std::vector<uint8_t>& out) override {
+        sync();
+        const auto& seq = sequence();
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        Q4CkptHdr h{};
+        h.position = seq.position;
+        h.n_layers = int32_t(layers_.size());
+        h.n_linear = n_linear_;
+        h.n_sparse = n_sparse_;
+        h.n_ple = n_ple_;
+        h.has_mtp = opt_.mtp ? 1 : 0;
+        h.ngram_len = ngram_len_;
+        h.payload_bytes = l1_payload_bytes();
+
+        out.resize(sizeof(Q4CkptHdr) + h.payload_bytes);
+        std::memcpy(out.data(), &h, sizeof(h));
+        uint8_t* p = out.data() + sizeof(h);
+
+        if (ngrams_ && seq.index) {
+            const auto st = seq.index->state();
+            const size_t b = st.size() * sizeof(int32_t);
+            std::memcpy(p, st.data(), b);
+            p += b;
+        }
+        auto d2h_f = [&](const float* src, size_t elems) {
+            if (!elems) return;
+            const size_t b = elems * sizeof(float);
+            check(cudaMemcpyAsync(p, src, b, cudaMemcpyDeviceToHost, stream_.value));
+            p += b;
+        };
+        d2h_f(seq.logits, size_t(c.vocab));
+        if (opt_.mtp) {
+            d2h_f(seq.last_hidden, size_t(features()));
+            d2h_f(seq.mtp_cache.index_sum, size_t(q.index_dim));
+        }
+        const size_t conv_elems = size_t(linear_width()) * 3;
+        const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
+        const size_t ple_hist_elems = size_t(q.ple_taps - 1) * q.ple_dilation * features();
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& L = layers_[i];
+            const auto& ls = seq.layers[i];
+            if (L.sparse) {
+                d2h_f(ls.qsa.index_sum, size_t(q.index_dim));
+            } else {
+                d2h_f(ls.conv, conv_elems);
+                d2h_f(ls.recurrent, rec_elems);
+            }
+            if (L.ple) {
+                d2h_f(ls.ple_history, ple_hist_elems);
+            }
+        }
+        sync();
+        return true;
+    }
+
+    bool restore_checkpoint(const std::vector<uint8_t>& in) override {
+        if (in.size() < sizeof(Q4CkptHdr)) return false;
+        Q4CkptHdr h{};
+        std::memcpy(&h, in.data(), sizeof(h));
+        const uint64_t expected_payload = l1_payload_bytes();
+        if (h.magic != 0x51344331u ||
+            h.position < 0 || h.position > opt_.max_ctx ||
+            h.n_layers != int32_t(layers_.size()) ||
+            h.n_linear != n_linear_ || h.n_sparse != n_sparse_ || h.n_ple != n_ple_ ||
+            h.has_mtp != (opt_.mtp ? 1 : 0) ||
+            h.ngram_len != ngram_len_ ||
+            h.payload_bytes != expected_payload ||
+            in.size() != sizeof(Q4CkptHdr) + expected_payload) {
+            return false;
+        }
+        sync();
+        auto& seq = sequence();
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const uint8_t* p = in.data() + sizeof(Q4CkptHdr);
+
+        if (ngrams_ && seq.index) {
+            std::vector<int32_t> nst(static_cast<size_t>(ngram_len_));
+            const size_t b = nst.size() * sizeof(int32_t);
+            std::memcpy(nst.data(), p, b);
+            seq.index->restore(nst);
+            p += b;
+        }
+        auto h2d_f = [&](float* dst, size_t elems) {
+            if (!elems) return;
+            const size_t b = elems * sizeof(float);
+            check(cudaMemcpyAsync(dst, p, b, cudaMemcpyHostToDevice, stream_.value));
+            p += b;
+        };
+        h2d_f(seq.logits, size_t(c.vocab));
+        if (opt_.mtp) {
+            h2d_f(seq.last_hidden, size_t(features()));
+            h2d_f(seq.mtp_cache.index_sum, size_t(q.index_dim));
+        }
+        const size_t conv_elems = size_t(linear_width()) * 3;
+        const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
+        const size_t ple_hist_elems = size_t(q.ple_taps - 1) * q.ple_dilation * features();
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& L = layers_[i];
+            auto& ls = seq.layers[i];
+            if (L.sparse) {
+                h2d_f(ls.qsa.index_sum, size_t(q.index_dim));
+            } else {
+                h2d_f(ls.conv, conv_elems);
+                h2d_f(ls.recurrent, rec_elems);
+            }
+            if (L.ple) {
+                h2d_f(ls.ple_history, ple_hist_elems);
+            }
+        }
+        seq.position = h.position;
+        host_hidden_.clear();
+        host_prefill_logits_.clear();
+        sync();
+        return true;
+    }
+
+    bool has_kv_checkpoint() const override { return true; }
+
+    size_t kv_checkpoint_bytes(int n_tokens) const override {
+        if (n_tokens < 0 || n_tokens > opt_.max_ctx) return 0;
+        return sizeof(Q4KvHdr) + l2_payload_bytes(n_tokens);
+    }
+
+    bool save_kv_prefix(std::vector<uint8_t>& out, int n_tokens) override {
+        if (n_tokens < 0 || n_tokens > opt_.max_ctx) return false;
+        sync();
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int kv_width = c.n_kv_heads * c.head_dim;
+        Q4KvHdr h{};
+        h.n_tokens = n_tokens;
+        h.n_sparse = n_sparse_;
+        h.has_mtp = opt_.mtp ? 1 : 0;
+        h.kv_width = kv_width;
+        h.index_dim = q.index_dim;
+        h.index_group = q.index_group;
+        h.payload_bytes = l2_payload_bytes(n_tokens);
+
+        out.resize(sizeof(Q4KvHdr) + h.payload_bytes);
+        std::memcpy(out.data(), &h, sizeof(h));
+        uint8_t* p = out.data() + sizeof(h);
+
+        auto save_state = [&](const Qwen4SparseState& st, const SparseHostView& hv, int tokens) {
+            const size_t kv_elems = size_t(tokens) * kv_width;
+            const size_t idx_elems = size_t(tokens / q.index_group) * q.index_dim;
+            copy_d2h(p, st.k, hv.k, kv_elems);
+            p += kv_elems * sizeof(__half);
+            copy_d2h(p, st.v, hv.v, kv_elems);
+            p += kv_elems * sizeof(__half);
+            copy_d2h(p, st.index_keys, hv.index_keys, idx_elems);
+            p += idx_elems * sizeof(float);
+        };
+
+        const auto& seq = sequence();
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!layers_[i].sparse) continue;
+            save_state(seq.layers[i].qsa, seq.layers[i].qsa_host, n_tokens);
+        }
+        if (opt_.mtp) {
+            save_state(seq.mtp_cache, seq.mtp_host, std::max(0, n_tokens - 1));
+        }
+        sync();
+        return true;
+    }
+
+    bool restore_kv_prefix(const std::vector<uint8_t>& in) override {
+        if (in.size() < sizeof(Q4KvHdr)) return false;
+        Q4KvHdr h{};
+        std::memcpy(&h, in.data(), sizeof(h));
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int kv_width = c.n_kv_heads * c.head_dim;
+        if (h.magic != 0x51344B31u ||
+            h.n_tokens < 0 || h.n_tokens > opt_.max_ctx ||
+            h.n_sparse != n_sparse_ ||
+            h.has_mtp != (opt_.mtp ? 1 : 0) ||
+            h.kv_width != kv_width ||
+            h.index_dim != q.index_dim ||
+            h.index_group != q.index_group) {
+            return false;
+        }
+        const uint64_t expected = l2_payload_bytes(h.n_tokens);
+        if (h.payload_bytes != expected || in.size() != sizeof(Q4KvHdr) + expected) return false;
+        sync();
+
+        const uint8_t* p = in.data() + sizeof(Q4KvHdr);
+        auto restore_state = [&](Qwen4SparseState& st, SparseHostView& hv, int tokens) {
+            const size_t kv_elems = size_t(tokens) * kv_width;
+            const size_t idx_elems = size_t(tokens / q.index_group) * q.index_dim;
+            copy_h2d(st.k, hv.k, p, kv_elems);
+            p += kv_elems * sizeof(__half);
+            copy_h2d(st.v, hv.v, p, kv_elems);
+            p += kv_elems * sizeof(__half);
+            copy_h2d(st.index_keys, hv.index_keys, p, idx_elems);
+            p += idx_elems * sizeof(float);
+        };
+
+        auto& seq = sequence();
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            if (!layers_[i].sparse) continue;
+            restore_state(seq.layers[i].qsa, seq.layers[i].qsa_host, h.n_tokens);
+        }
+        if (opt_.mtp) {
+            restore_state(seq.mtp_cache, seq.mtp_host, std::max(0, h.n_tokens - 1));
+        }
+        sync();
+        return true;
+    }
 
 private:
     const EngineOptions opt_;
@@ -333,6 +626,105 @@ private:
     int *token_ = nullptr, *arg_ = nullptr;
     std::vector<float> router_logits_, host_hidden_, host_logits_, host_prefill_logits_;
     std::vector<Qwen4ExpertRoute> routes_;
+    int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0;
+
+    // Batched prefill state (lazily allocated)
+    CudaStorage pf_storage_;
+    MappedHostStorage pf_host_;
+    LinearPrefill lp_{};
+    int pf_chunk_ = 0;
+    uint8_t* pf_pool_ = nullptr;
+    size_t pf_pool_bytes_ = 0;
+    float *pf_residual_ = nullptr, *pf_mixed_ = nullptr, *pf_branch_ = nullptr, *pf_inj_ = nullptr;
+    float *pf_mtp_prev_h_ = nullptr;
+    __half* pf_mixed_h_ = nullptr;
+    int* pf_tok_ = nullptr;
+    Qwen4GatedResidualSeqScratch mix_seq_{};
+    Qwen4PleSeqScratch ple_seq_{};
+    Qwen4LinearAttentionSeqScratch lin_seq_{};
+    Qwen4SparseSeqScratch sparse_seq_{};
+    Qwen4MoeSeqScratch moe_seq_{};
+    float *pf_mtp_emb_ = nullptr, *pf_mtp_stream_ = nullptr, *pf_mtp_res_ = nullptr;
+    __half *pf_mtp_h_ = nullptr;
+
+    struct Q4CkptHdr {
+        uint32_t magic = 0x51344331u; // "Q4C1"
+        int32_t position = 0;
+        int32_t n_layers = 0;
+        int32_t n_linear = 0;
+        int32_t n_sparse = 0;
+        int32_t n_ple = 0;
+        int32_t has_mtp = 0;
+        int32_t ngram_len = 0;
+        uint64_t payload_bytes = 0;
+    };
+
+    struct Q4KvHdr {
+        uint32_t magic = 0x51344B31u; // "Q4K1"
+        int32_t n_tokens = 0;
+        int32_t n_sparse = 0;
+        int32_t has_mtp = 0;
+        int32_t kv_width = 0;
+        int32_t index_dim = 0;
+        int32_t index_group = 0;
+        uint64_t payload_bytes = 0;
+    };
+
+    size_t l1_payload_bytes() const {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        size_t bytes = size_t(ngram_len_) * sizeof(int32_t) + size_t(c.vocab) * sizeof(float);
+        if (opt_.mtp) bytes += (size_t(features()) + size_t(q.index_dim)) * sizeof(float);
+        bytes += size_t(n_linear_) * (size_t(linear_width()) * 3 + size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim) * sizeof(float);
+        bytes += size_t(n_sparse_) * size_t(q.index_dim) * sizeof(float);
+        bytes += size_t(n_ple_) * size_t(q.ple_taps - 1) * q.ple_dilation * features() * sizeof(float);
+        return bytes;
+    }
+
+    size_t l2_payload_bytes(int n_tokens) const {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int kv_width = c.n_kv_heads * c.head_dim;
+        const size_t kv_elems = size_t(n_tokens) * kv_width;
+        const size_t idx_elems = size_t(n_tokens / q.index_group) * q.index_dim;
+        size_t bytes = size_t(n_sparse_) * (2 * kv_elems * sizeof(__half) + idx_elems * sizeof(float));
+        if (opt_.mtp) {
+            const int mtp_tokens = std::max(0, n_tokens - 1);
+            const size_t m_kv = size_t(mtp_tokens) * kv_width;
+            const size_t m_idx = size_t(mtp_tokens / q.index_group) * q.index_dim;
+            bytes += 2 * m_kv * sizeof(__half) + m_idx * sizeof(float);
+        }
+        return bytes;
+    }
+
+    template <class T>
+    void copy_d2h(void* dst, const T* src, const T* host_src, size_t count) const {
+        if (!count) return;
+        if (host_src) std::memcpy(dst, host_src, count * sizeof(T));
+        else check(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyDeviceToHost, stream_.value));
+    }
+
+    template <class T>
+    void copy_h2d(T* dst, T* host_dst, const void* src, size_t count) const {
+        if (!count) return;
+        if (host_dst) std::memcpy(host_dst, src, count * sizeof(T));
+        else check(cudaMemcpyAsync(dst, src, count * sizeof(T), cudaMemcpyHostToDevice, stream_.value));
+    }
+
+    static bool batch_prefill_enabled() {
+        const char* e = std::getenv("QV_QWEN4_BATCH_PREFILL");
+        return !(e && e[0] == '0' && e[1] == '\0');
+    }
+
+    static int prefill_chunk_override() {
+        const char* e = std::getenv("QV_QWEN4_PREFILL_CHUNK");
+        if (!e || !*e) return 0;
+        int val = 0;
+        const auto [end, err] = std::from_chars(e, e + std::strlen(e), val);
+        return (err == std::errc{} && end == e + std::strlen(e) && val > 0) ? val : 0;
+    }
+
+    static size_t align256(size_t x) { return (x + 255) & ~size_t(255); }
 
     Sequence& sequence() { return sequences_[active_]; }
     int features() const { return cfg_.hidden * cfg_.qwen4.streams; }
@@ -397,7 +789,8 @@ private:
             while (bytes) {
                 const size_t count = std::min(chunk.size(), bytes);
                 if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
-                check(cudaMemcpy(destination, chunk.data(), count, cudaMemcpyHostToDevice));
+                check(cudaMemcpyAsync(destination, chunk.data(), count, cudaMemcpyHostToDevice, stream_.value));
+                sync();
                 destination += count;
                 bytes -= count;
             }
@@ -604,23 +997,34 @@ private:
 
         if (ngrams_) {
             const int row = ngrams_->row_width();
+            const size_t heads = rows_.size();
+            const size_t max_codes_stride = size_t(row);
+            const size_t max_meta_stride = size_t(row / 64) * 4;
+            uint8_t *ple_h_codes = nullptr, *ple_h_meta = nullptr;
+            (void)host_cache_.alloc<uint8_t>(heads * max_codes_stride, &ple_h_codes);
+            (void)host_cache_.alloc<uint8_t>(heads * max_meta_stride, &ple_h_meta);
             auto* zero = state_.alloc<int>(1);
             clear(zero, 1);
             ple_tmp_ = {state_.alloc<uint32_t>(row / 4), state_.alloc<__half2>(row / 64), zero,
-                        ff(q.ple_width), ff(q.ple_width / 32), ff(f), ff(f), ff(f), ff(h), ff(f), ff(f)};
+                        ff(q.ple_width), ff(q.ple_width / 32), ff(f), ff(f), ff(f), ff(h), ff(f), ff(f),
+                        ple_h_codes, ple_h_meta, max_codes_stride, max_meta_stride,
+                        state_.alloc<uint32_t>((heads * max_codes_stride + 3) / 4),
+                        state_.alloc<__half2>((heads * max_meta_stride + 3) / 4)};
         }
     }
 
-    Qwen4SparseState allocate_sparse(int cap) {
+    Qwen4SparseState allocate_sparse(int cap, SparseHostView& host_view) {
         const auto& c = cfg_;
         const auto& q = c.qwen4;
         const size_t count = size_t(cap) * c.n_kv_heads * c.head_dim;
         const bool host = cap >= 32768;
-        auto kv = [&] { return host ? host_cache_.alloc<__half>(count) : state_.alloc<__half>(count); };
+        __half* k_dev = host ? host_cache_.alloc<__half>(count, &host_view.k) : state_.alloc<__half>(count);
+        __half* v_dev = host ? host_cache_.alloc<__half>(count, &host_view.v) : state_.alloc<__half>(count);
         const size_t index_count = size_t(cap / q.index_group) * q.index_dim;
-        auto* index = host && !keep_index_on_device_
-            ? host_cache_.alloc<float>(index_count) : state_.alloc<float>(index_count);
-        return {kv(), kv(), index, state_.alloc<float>(q.index_dim), cap};
+        float* index = (host && !keep_index_on_device_)
+            ? host_cache_.alloc<float>(index_count, &host_view.index_keys)
+            : state_.alloc<float>(index_count);
+        return {k_dev, v_dev, index, state_.alloc<float>(q.index_dim), cap};
     }
 
     void allocate_sequence(Sequence& sequence) {
@@ -631,12 +1035,12 @@ private:
         sequence.logits = ff(c.vocab);
         if (opt_.mtp) {
             sequence.last_hidden = ff(features());
-            sequence.mtp_cache = allocate_sparse(cap);
+            sequence.mtp_cache = allocate_sparse(cap, sequence.mtp_host);
         }
         for (const auto& layer : layers_) {
             LayerState state;
             if (layer.sparse) {
-                state.qsa = allocate_sparse(cap);
+                state.qsa = allocate_sparse(cap, state.qsa_host);
             } else {
                 state.conv = ff(size_t(linear_width()) * 3);
                 state.recurrent = ff(size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim);
@@ -653,6 +1057,342 @@ private:
         check(cudaMemcpyAsync(host_hidden_.data() + begin, ptr, width * sizeof(float),
                               cudaMemcpyDeviceToHost, stream_.value));
         sync();
+    }
+
+    struct PrefillBudget {
+        size_t total = 0;
+        size_t pool = 0;
+        size_t slab = 0;
+    };
+
+    PrefillBudget prefill_vram_budget(int Tc, size_t want_slab) const {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden, f = features(), v = c.lin_v_heads * c.lin_v_dim;
+        const int k = c.n_kv_heads * c.head_dim, a = c.n_heads * c.head_dim;
+        const int expert_width = std::max(c.inter, q.shared_width);
+
+        const size_t min_slab = std::max<size_t>(4u << 20, size_t(f) * 256 * sizeof(__half));
+        const size_t slab = std::max(want_slab, min_slab);
+
+        size_t persistent = align256(size_t(Tc) * f * sizeof(float))
+                          + align256(size_t(Tc) * h * sizeof(float))
+                          + align256(size_t(Tc) * h * sizeof(__half))
+                          + align256(size_t(Tc) * h * sizeof(float))
+                          + align256(size_t(Tc) * q.streams * sizeof(float))
+                          + align256(size_t(Tc) * sizeof(int));
+        if (opt_.mtp) persistent += align256(size_t(f) * sizeof(float));
+
+        const size_t p_mix = align256(size_t(Tc) * f * sizeof(float))
+                           + align256(size_t(Tc) * f * sizeof(__half))
+                           + align256(size_t(Tc) * q.mix_rank * sizeof(float))
+                           + align256(size_t(Tc) * q.mix_rank * sizeof(__half))
+                           + align256(size_t(Tc) * f * sizeof(float));
+
+        size_t p_ple = 0;
+        if (ngrams_) {
+            const size_t heads = rows_.size();
+            const int row_w = ngrams_->row_width();
+            p_ple = align256(size_t(Tc) * heads * size_t(row_w))
+                  + align256(size_t(Tc) * heads * size_t(row_w / 64) * 4)
+                  + align256(size_t(Tc) * q.ple_width * sizeof(__half))
+                  + align256(size_t(Tc) * f * sizeof(float))
+                  + align256(size_t(Tc) * f * sizeof(float))
+                  + align256(size_t(Tc) * h * sizeof(float))
+                  + align256(size_t(q.ple_width) * sizeof(float));
+        }
+
+        const size_t p_lin = align256(size_t(Tc) * linear_width() * sizeof(float))
+                           + align256(size_t(Tc) * linear_width() * sizeof(float))
+                           + align256(size_t(Tc) * v * sizeof(float))
+                           + align256(size_t(Tc) * c.lin_v_heads * sizeof(float))
+                           + align256(size_t(Tc) * c.lin_v_heads * sizeof(float))
+                           + align256(size_t(Tc) * v * sizeof(__half));
+
+        const size_t p_sparse = align256(size_t(Tc) * 2 * a * sizeof(float))
+                              + align256(size_t(Tc) * k * sizeof(float))
+                              + align256(size_t(Tc) * k * sizeof(float))
+                              + align256(size_t(Tc) * (q.index_heads + 1) * q.index_dim * sizeof(float))
+                              + align256(size_t(Tc) * a * sizeof(float))
+                              + align256(size_t(Tc) * a * sizeof(__half));
+
+        const size_t p_moe = align256(size_t(Tc) * (q.experts + 1) * sizeof(float))
+                           + align256(size_t(Tc) * h * sizeof(__half))
+                           + align256(size_t(Tc) * 2 * expert_width * sizeof(float))
+                           + align256(size_t(Tc) * expert_width * sizeof(__half))
+                           + align256(size_t(Tc) * h * sizeof(float))
+                           + align256(size_t(Tc) * q.topk * sizeof(int))
+                           + align256(size_t(Tc) * q.topk * sizeof(float))
+                           + align256(size_t(Tc) * sizeof(float));
+
+        size_t p_mtp = 0;
+        if (opt_.mtp) {
+            p_mtp = align256(size_t(Tc) * h * sizeof(float))
+                  + align256(size_t(Tc) * h * sizeof(float))
+                  + align256(size_t(Tc) * h * sizeof(__half))
+                  + align256(size_t(Tc) * f * sizeof(float));
+        }
+
+        const size_t pool = std::max({p_mix, p_ple, p_lin, p_sparse, p_moe, p_mtp});
+        return {persistent + pool + slab, pool, slab};
+    }
+
+    void ensure_prefill_buffers() {
+        if (pf_chunk_ != 0) return;
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden, f = features(), v = c.lin_v_heads * c.lin_v_dim;
+        const int k = c.n_kv_heads * c.head_dim, a = c.n_heads * c.head_dim;
+        const int expert_width = std::max(c.inter, q.shared_width);
+
+        int cap = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : 2048;
+        if (const int ovr = prefill_chunk_override(); ovr > 0) cap = std::min(cap, ovr);
+        cap = std::min(cap, 512);
+        if (cap < 2) {
+            pf_chunk_ = 1;
+            return;
+        }
+
+        size_t free_bytes = 0, total_bytes = 0;
+        check(cudaMemGetInfo(&free_bytes, &total_bytes));
+        constexpr size_t reserve = 128u << 20;
+
+        int chosen_tc = 0;
+        PrefillBudget chosen_budget{};
+        std::vector<int> candidates;
+        for (int tc : {512, 256, 128, 64, 32}) {
+            if (tc <= cap) candidates.push_back(tc);
+        }
+        if (candidates.empty()) candidates.push_back(cap);
+
+        for (size_t want_slab : {size_t(8u << 20), size_t(4u << 20)}) {
+            for (int tc : candidates) {
+                const auto b = prefill_vram_budget(tc, want_slab);
+                if (b.total + reserve <= free_bytes) {
+                    chosen_tc = tc;
+                    chosen_budget = b;
+                    break;
+                }
+            }
+            if (chosen_tc > 0) break;
+        }
+        if (chosen_tc < 2) {
+            pf_chunk_ = 1;
+            return;
+        }
+
+        pf_chunk_ = chosen_tc;
+        const int Tc = pf_chunk_;
+        lp_.init(stream_.value, chosen_budget.slab);
+
+        pf_residual_ = pf_storage_.alloc<float>(size_t(Tc) * f);
+        pf_mixed_ = pf_storage_.alloc<float>(size_t(Tc) * h);
+        pf_mixed_h_ = pf_storage_.alloc<__half>(size_t(Tc) * h);
+        pf_branch_ = pf_storage_.alloc<float>(size_t(Tc) * h);
+        pf_inj_ = pf_storage_.alloc<float>(size_t(Tc) * q.streams);
+        pf_tok_ = pf_storage_.alloc<int>(size_t(Tc));
+        if (opt_.mtp) pf_mtp_prev_h_ = pf_storage_.alloc<float>(size_t(f));
+
+        pf_pool_bytes_ = chosen_budget.pool;
+        pf_pool_ = pf_storage_.alloc<uint8_t>(pf_pool_bytes_);
+
+        auto carve = [&](size_t& cur, size_t bytes) -> uint8_t* {
+            uint8_t* ptr = pf_pool_ + cur;
+            cur += align256(bytes);
+            return ptr;
+        };
+
+        // 1. Mix phase
+        {
+            size_t cur = 0;
+            mix_seq_.normalized = reinterpret_cast<float*>(carve(cur, size_t(Tc) * f * sizeof(float)));
+            mix_seq_.normalized_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * f * sizeof(__half)));
+            mix_seq_.lowrank = reinterpret_cast<float*>(carve(cur, size_t(Tc) * q.mix_rank * sizeof(float)));
+            mix_seq_.lowrank_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * q.mix_rank * sizeof(__half)));
+            mix_seq_.mix_logits = reinterpret_cast<float*>(carve(cur, size_t(Tc) * f * sizeof(float)));
+        }
+
+        // 2. PLE phase
+        if (ngrams_) {
+            const size_t heads = rows_.size();
+            const int row_w = ngrams_->row_width();
+            const size_t max_codes_bytes = size_t(Tc) * heads * size_t(row_w);
+            const size_t max_meta_bytes = size_t(Tc) * heads * size_t(row_w / 64) * 4;
+            size_t cur = 0;
+            ple_seq_.dev_codes = reinterpret_cast<uint32_t*>(carve(cur, max_codes_bytes));
+            ple_seq_.dev_meta = reinterpret_cast<__half2*>(carve(cur, max_meta_bytes));
+            ple_seq_.embedding_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * q.ple_width * sizeof(__half)));
+            ple_seq_.buf_a = reinterpret_cast<float*>(carve(cur, size_t(Tc) * f * sizeof(float)));
+            ple_seq_.buf_b = reinterpret_cast<float*>(carve(cur, size_t(Tc) * f * sizeof(float)));
+            ple_seq_.value = reinterpret_cast<float*>(carve(cur, size_t(Tc) * h * sizeof(float)));
+            ple_seq_.row_embedding = reinterpret_cast<float*>(carve(cur, size_t(q.ple_width) * sizeof(float)));
+            ple_seq_.row_codes = ple_tmp_.row_codes;
+            ple_seq_.row_meta = ple_tmp_.row_meta;
+            ple_seq_.zero = ple_tmp_.zero;
+            ple_seq_.codes_capacity = max_codes_bytes;
+            ple_seq_.meta_capacity = max_meta_bytes;
+            (void)pf_host_.alloc<uint8_t>(max_codes_bytes, &ple_seq_.host_codes);
+            (void)pf_host_.alloc<uint8_t>(max_meta_bytes, &ple_seq_.host_meta);
+        }
+
+        // 3. Linear attention phase
+        {
+            size_t cur = 0;
+            lin_seq_.qkv = reinterpret_cast<float*>(carve(cur, size_t(Tc) * linear_width() * sizeof(float)));
+            lin_seq_.convolved = reinterpret_cast<float*>(carve(cur, size_t(Tc) * linear_width() * sizeof(float)));
+            lin_seq_.z = reinterpret_cast<float*>(carve(cur, size_t(Tc) * v * sizeof(float)));
+            lin_seq_.alpha = reinterpret_cast<float*>(carve(cur, size_t(Tc) * c.lin_v_heads * sizeof(float)));
+            lin_seq_.beta = reinterpret_cast<float*>(carve(cur, size_t(Tc) * c.lin_v_heads * sizeof(float)));
+            lin_seq_.mixed_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * v * sizeof(__half)));
+        }
+
+        // 4. Sparse attention phase
+        {
+            size_t cur = 0;
+            sparse_seq_.q = reinterpret_cast<float*>(carve(cur, size_t(Tc) * 2 * a * sizeof(float)));
+            sparse_seq_.k = reinterpret_cast<float*>(carve(cur, size_t(Tc) * k * sizeof(float)));
+            sparse_seq_.v = reinterpret_cast<float*>(carve(cur, size_t(Tc) * k * sizeof(float)));
+            sparse_seq_.index_qk = reinterpret_cast<float*>(carve(cur, size_t(Tc) * (q.index_heads + 1) * q.index_dim * sizeof(float)));
+            sparse_seq_.q_norm = reinterpret_cast<float*>(carve(cur, size_t(Tc) * a * sizeof(float)));
+            sparse_seq_.mixed_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * a * sizeof(__half)));
+        }
+
+        // 5. MoE phase
+        {
+            size_t cur = 0;
+            moe_seq_.logits = reinterpret_cast<float*>(carve(cur, size_t(Tc) * (q.experts + 1) * sizeof(float)));
+            moe_seq_.x_e = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * h * sizeof(__half)));
+            moe_seq_.gate_up = reinterpret_cast<float*>(carve(cur, size_t(Tc) * 2 * expert_width * sizeof(float)));
+            moe_seq_.act_h = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * expert_width * sizeof(__half)));
+            moe_seq_.down = reinterpret_cast<float*>(carve(cur, size_t(Tc) * h * sizeof(float)));
+            moe_seq_.tok_ids = reinterpret_cast<int*>(carve(cur, size_t(Tc) * q.topk * sizeof(int)));
+            moe_seq_.tok_wts = reinterpret_cast<float*>(carve(cur, size_t(Tc) * q.topk * sizeof(float)));
+            moe_seq_.shared_wts = reinterpret_cast<float*>(carve(cur, size_t(Tc) * sizeof(float)));
+            (void)pf_host_.alloc<float>(size_t(Tc) * (q.experts + 1), &moe_seq_.host_logits);
+            (void)pf_host_.alloc<int>(size_t(Tc) * q.topk, &moe_seq_.host_tok_ids);
+            (void)pf_host_.alloc<float>(size_t(Tc) * q.topk, &moe_seq_.host_tok_wts);
+            (void)pf_host_.alloc<float>(size_t(Tc), &moe_seq_.host_shared_wts);
+        }
+
+        // 6. MTP prepare phase
+        if (opt_.mtp) {
+            size_t cur = 0;
+            pf_mtp_emb_ = reinterpret_cast<float*>(carve(cur, size_t(Tc) * h * sizeof(float)));
+            pf_mtp_stream_ = reinterpret_cast<float*>(carve(cur, size_t(Tc) * h * sizeof(float)));
+            pf_mtp_h_ = reinterpret_cast<__half*>(carve(cur, size_t(Tc) * h * sizeof(__half)));
+            pf_mtp_res_ = reinterpret_cast<float*>(carve(cur, size_t(Tc) * f * sizeof(float)));
+        }
+    }
+
+    void mtp_prefill_chunk(Sequence& seq, const int* tokens, int n, int pos0) {
+        if (!opt_.mtp || n <= 0) return;
+        const int h = cfg_.hidden, streams = cfg_.qwen4.streams, f = features();
+        const float eps = cfg_.eps;
+        const auto stream = stream_.value;
+        constexpr int threads = 256;
+
+        const int count_m = (pos0 == 0) ? (n - 1) : n;
+        const int tok_off = (pos0 == 0) ? 1 : 0;
+        const int mtp_pos0 = (pos0 == 0) ? 0 : (pos0 - 1);
+
+        if (count_m > 0) {
+            embed_rows(embeddings_, pf_tok_ + tok_off, count_m, pf_branch_, stream);
+            rmsnorm_rows_f16(pf_branch_, mtp_embed_norm_, pf_mtp_h_, h, count_m, eps, stream);
+            linear_seq(lp_, mtp_embed_, pf_mtp_h_, count_m, pf_mtp_emb_, stream);
+
+            for (int j = 0; j < streams; ++j) {
+                gather_stream_slice<<<dim3((h + threads - 1) / threads, count_m), threads, 0, stream>>>(
+                    pf_mtp_prev_h_, pf_residual_, pf_branch_, j, streams, h, pos0, count_m);
+                rmsnorm_rows_f16(pf_branch_, mtp_hidden_norm_ + size_t(j) * h, pf_mtp_h_, h, count_m, eps, stream);
+                linear_seq(lp_, mtp_hidden_, pf_mtp_h_, count_m, pf_mtp_stream_, stream);
+                scatter_add_mtp_stream<<<dim3((h + threads - 1) / threads, count_m), threads, 0, stream>>>(
+                    pf_mtp_stream_, pf_mtp_emb_, pf_mtp_res_, j, streams, h);
+            }
+            check(cudaMemcpyAsync(seq.last_hidden, pf_residual_ + size_t(n - 1) * f,
+                                  size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+            check(cudaMemcpyAsync(pf_residual_, pf_mtp_res_, size_t(count_m) * f * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+
+            qwen4_mix_residual_seq(lp_, mtp_layer_.attn_mix, mix_seq_, pf_residual_, nullptr, pf_mixed_h_,
+                                   pf_inj_, count_m, streams, h, eps, stream);
+            qwen4_sparse_attention_seq(lp_, mtp_sparse_, mtp_layer_.qsa, seq.mtp_cache, sparse_tmp_,
+                                       sparse_seq_, pf_mixed_h_, pf_branch_, mtp_pos0, count_m, stream, true, 1);
+        } else {
+            check(cudaMemcpyAsync(seq.last_hidden, pf_residual_ + size_t(n - 1) * f,
+                                  size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+        }
+        (void)tokens;
+    }
+
+    void prefill_chunk(const int* tokens, int n, int pos0, bool need_logits) {
+        auto& seq = sequence();
+        if (pos0 != seq.position || pos0 < 0 || n <= 0 || n > pf_chunk_ || pos0 + n > opt_.max_ctx) {
+            throw std::out_of_range("Qwen4 batched prefill range error");
+        }
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const auto stream = stream_.value;
+        const int h = c.hidden, f = features();
+        constexpr int threads = 256;
+
+        for (int t = 0; t < n; ++t) {
+            if (tokens[t] < 0 || tokens[t] >= c.vocab) {
+                throw std::out_of_range("Qwen4 token out of range");
+            }
+        }
+        host_hidden_.clear();
+        if (opt_.mtp && pos0 > 0) {
+            check(cudaMemcpyAsync(pf_mtp_prev_h_, seq.last_hidden, size_t(f) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+        }
+        check(cudaMemcpyAsync(pf_tok_, tokens, size_t(n) * sizeof(int), cudaMemcpyHostToDevice, stream));
+        sync();
+        embed_rows(embeddings_, pf_tok_, n, pf_branch_, stream);
+        broadcast_streams_seq<<<dim3((h + threads - 1) / threads, n), threads, 0, stream>>>(
+            pf_branch_, pf_residual_, q.streams, h);
+
+        std::vector<int64_t> ple_rows;
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& layer = layers_[i];
+            auto& cache = seq.layers[i];
+            if (layer.ple) {
+                const size_t heads = rows_.size();
+                ple_rows.resize(size_t(n) * heads);
+                for (int t = 0; t < n; ++t) {
+                    seq.index->append(tokens[t], std::span<int64_t>(ple_rows.data() + size_t(t) * heads, heads));
+                }
+                qwen4_ple_seq(lp_, layer.ple_weights, ple_seq_, *ngrams_, ple_rows, pf_residual_,
+                              cache.ple_history, n, q.streams, h, pos0, c.eps, stream);
+            }
+            qwen4_mix_residual_seq(lp_, layer.attn_mix, mix_seq_, pf_residual_, nullptr, pf_mixed_h_,
+                                   pf_inj_, n, q.streams, h, c.eps, stream);
+            if (layer.sparse) {
+                qwen4_sparse_attention_seq(lp_, sparse_, layer.qsa, cache.qsa, sparse_tmp_, sparse_seq_,
+                                           pf_mixed_h_, pf_branch_, pos0, n, stream);
+            } else {
+                qwen4_linear_attention_seq(lp_, layer.linear, lin_seq_, pf_mixed_h_, pf_branch_,
+                                           cache.conv, cache.recurrent, n, c.lin_k_heads, c.lin_v_heads, c.eps, stream);
+            }
+            qwen4_inject_residual_seq(pf_residual_, pf_branch_, pf_inj_, n, q.streams, h, stream);
+
+            qwen4_mix_residual_seq(lp_, layer.mlp_mix, mix_seq_, pf_residual_, pf_mixed_, pf_mixed_h_,
+                                   pf_inj_, n, q.streams, h, c.eps, stream);
+            qwen4_moe_seq(lp_, layer.mlp, moe_seq_, pf_mixed_, pf_mixed_h_, pf_branch_, n,
+                          q.experts, q.topk, q.normalize_topk, stream);
+            qwen4_inject_residual_seq(pf_residual_, pf_branch_, pf_inj_, n, q.streams, h, stream);
+        }
+
+        if (need_logits) {
+            check(cudaMemcpyAsync(residual_, pf_residual_ + size_t(n - 1) * f, size_t(f) * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, stream));
+            qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
+            xsum32(mixed_, mix_tmp_.sums, h, stream);
+            gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+        }
+        if (opt_.mtp) {
+            mtp_prefill_chunk(seq, tokens, n, pos0);
+        }
+        seq.position += n;
     }
 
     bool draft(Sequence& seq, int pos, bool propose) {

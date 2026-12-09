@@ -24,7 +24,9 @@ public:
                    std::span<const Qwen4NgramHead> heads);
 
     size_t head_count() const { return heads_.size(); }
+    std::span<const int32_t> state() const { return previous_; }
     void reset();
+    void restore(std::span<const int32_t> previous);
     void append(int32_t token, std::span<int64_t> rows);
 
 private:

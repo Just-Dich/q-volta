@@ -1,0 +1,609 @@
+#include "qv/engine.h"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <random>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value && *value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct QuantEntry {
+    int bits = 4;
+    int group = 64;
+    std::vector<int64_t> shape;
+    uint64_t off_q = 0, nbytes_q = 0;
+    uint64_t off_sm = 0, nbytes_sm = 0;
+};
+
+struct DenseEntry {
+    std::string kind;
+    std::vector<int64_t> shape;
+    uint64_t off = 0, nbytes = 0;
+};
+
+class SyntheticQvWriter {
+public:
+    explicit SyntheticQvWriter(const std::filesystem::path& path) : path_(path) {}
+
+    void add_f32(const std::string& name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
+        DenseEntry e;
+        e.kind = "f32";
+        e.shape = shape;
+        e.off = append_bytes(vals.data(), vals.size() * sizeof(float));
+        e.nbytes = vals.size() * sizeof(float);
+        dense_.emplace_back(name, std::move(e));
+    }
+
+    void add_f16(const std::string& name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
+        std::vector<__half> h(vals.size());
+        for (size_t i = 0; i < vals.size(); ++i) h[i] = __float2half(vals[i]);
+        DenseEntry e;
+        e.kind = "f16";
+        e.shape = shape;
+        e.off = append_bytes(h.data(), h.size() * sizeof(__half));
+        e.nbytes = h.size() * sizeof(__half);
+        dense_.emplace_back(name, std::move(e));
+    }
+
+    void add_quant(const std::string& name, const std::vector<float>& vals, int bits,
+                   const std::vector<int64_t>& shape, int group = 64) {
+        const int64_t width = shape.back();
+        const int64_t rows = int64_t(vals.size()) / width;
+        const int64_t chunks = width / 32;
+        const int64_t groups = width / group;
+        const int qmax = (1 << bits) - 1;
+
+        std::vector<uint32_t> packed(size_t(rows) * chunks * bits, 0);
+        std::vector<__half> sm(size_t(rows) * groups * 2);
+
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t g = 0; g < groups; ++g) {
+                const float* src = vals.data() + size_t(r) * width + g * group;
+                float mn = src[0], mx = src[0];
+                for (int i = 1; i < group; ++i) {
+                    mn = std::min(mn, src[i]);
+                    mx = std::max(mx, src[i]);
+                }
+                __half s16 = __float2half((mx - mn) / float(qmax));
+                __half m16 = __float2half(mn);
+                float sf = __half2float(s16);
+                if (sf <= 0.0f) {
+                    sf = 1.0f;
+                    s16 = __float2half(1.0f);
+                }
+                const float mf = __half2float(m16);
+                sm[(size_t(r) * groups + g) * 2 + 0] = s16;
+                sm[(size_t(r) * groups + g) * 2 + 1] = m16;
+
+                for (int i = 0; i < group; ++i) {
+                    const int k = int(g * group + i);
+                    const int c = k >> 5;
+                    const int idx = k & 31;
+                    int q = int(std::lround((src[i] - mf) / sf));
+                    q = std::clamp(q, 0, qmax);
+                    uint32_t* w = packed.data() + (size_t(r) * chunks + c) * bits;
+                    if (bits == 3) {
+                        w[idx & 1] |= uint32_t(q & 3) << (2 * (idx >> 1));
+                        w[2] |= uint32_t((q >> 2) & 1) << idx;
+                    } else if (bits == 4) {
+                        w[idx & 3] |= uint32_t(q & 15) << (4 * (idx >> 2));
+                    }
+                }
+            }
+        }
+
+        QuantEntry e;
+        e.bits = bits;
+        e.group = group;
+        e.shape = shape;
+        e.nbytes_q = packed.size() * sizeof(uint32_t);
+        e.off_q = append_bytes(packed.data(), e.nbytes_q);
+        e.nbytes_sm = sm.size() * sizeof(__half);
+        e.off_sm = append_bytes(sm.data(), e.nbytes_sm);
+        quant_.emplace_back(name, std::move(e));
+    }
+
+    void write(const std::string& config_json) {
+        std::ostringstream ss;
+        ss << "{\"format\":\"qvolta-v1\",\"format_version\":1,\"config\":" << config_json << ",\"tensors\":{";
+        bool first = true;
+        auto write_shape = [&](const std::vector<int64_t>& sh) {
+            ss << "[";
+            for (size_t i = 0; i < sh.size(); ++i) {
+                if (i) ss << ",";
+                ss << sh[i];
+            }
+            ss << "]";
+        };
+        for (const auto& [name, e] : dense_) {
+            if (!first) ss << ",";
+            first = false;
+            ss << "\"" << name << "\":{\"kind\":\"" << e.kind << "\",\"shape\":";
+            write_shape(e.shape);
+            ss << ",\"off\":" << e.off << ",\"nbytes\":" << e.nbytes << "}";
+        }
+        for (const auto& [name, e] : quant_) {
+            if (!first) ss << ",";
+            first = false;
+            ss << "\"" << name << "\":{\"kind\":\"q\",\"bits\":" << e.bits << ",\"group\":" << e.group << ",\"shape\":";
+            write_shape(e.shape);
+            ss << ",\"off_q\":" << e.off_q << ",\"nbytes_q\":" << e.nbytes_q
+               << ",\"off_sm\":" << e.off_sm << ",\"nbytes_sm\":" << e.nbytes_sm << "}";
+        }
+        ss << "}}";
+        const std::string hdr = ss.str();
+        const uint64_t jl = hdr.size();
+        const uint64_t doff = ((24 + jl + 4095) / 4096) * 4096;
+
+        std::ofstream f(path_, std::ios::binary);
+        if (!f) throw std::runtime_error("cannot create " + path_.string());
+        const char magic[8] = {'Q', 'V', 'O', 'L', 'T', 'A', '1', '\0'};
+        f.write(magic, 8);
+        f.write(reinterpret_cast<const char*>(&jl), 8);
+        f.write(reinterpret_cast<const char*>(&doff), 8);
+        f.write(hdr.data(), hdr.size());
+        std::vector<char> pad(size_t(doff - 24 - jl), 0);
+        if (!pad.empty()) f.write(pad.data(), pad.size());
+        if (!data_.empty()) f.write(reinterpret_cast<const char*>(data_.data()), data_.size());
+    }
+
+private:
+    uint64_t append_bytes(const void* src, size_t nbytes) {
+        const size_t pad = (-data_.size()) & 255;
+        if (pad) data_.resize(data_.size() + pad, 0);
+        const uint64_t off = data_.size();
+        const auto* b = reinterpret_cast<const uint8_t*>(src);
+        data_.insert(data_.end(), b, b + nbytes);
+        return off;
+    }
+
+    std::filesystem::path path_;
+    std::vector<uint8_t> data_;
+    std::vector<std::pair<std::string, DenseEntry>> dense_;
+    std::vector<std::pair<std::string, QuantEntry>> quant_;
+};
+
+struct ModelDims {
+    int hidden = 128;
+    int streams = 2;
+    int mix_rank = 64;
+    int n_layers = 4;
+    int vocab = 256;
+    int n_heads = 4;
+    int n_kv_heads = 2;
+    int head_dim = 64;
+    int rope_dim = 32;
+    int inter = 64;
+    int shared_width = 64;
+    int experts = 8;
+    int topk = 2;
+    int lin_k_heads = 2;
+    int lin_v_heads = 4;
+    int lin_k_dim = 128;
+    int lin_v_dim = 128;
+    int conv_k = 4;
+    int ple_width = 128;
+    int ple_taps = 4;
+    int ngram_size = 3;
+    int heads_per_ngram = 1; // (3 - 1) * 1 = 2 heads -> row_width = 64
+    int row_width = 64;
+    int ngram_rows = 128;
+    int index_heads = 2;
+    int index_dim = 64;
+    int index_kv_heads = 1;
+    int index_group = 4;
+    int index_budget = 16;
+    int eos = 255;
+};
+
+std::vector<float> rand_vec(std::mt19937& rng, size_t n, float scale) {
+    std::normal_distribution<float> dist(0.0f, scale);
+    std::vector<float> out(n);
+    for (float& v : out) v = dist(rng);
+    return out;
+}
+
+void write_mixer(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, bool inject, std::mt19937& rng) {
+    const int f = d.hidden * d.streams;
+    w.add_f32(p + "hc_norm.weight", rand_vec(rng, f, 0.05f), {f});
+    w.add_quant(p + "input_mix_weight_down.weight", rand_vec(rng, size_t(d.mix_rank) * f, 0.08f), 4, {d.mix_rank, f});
+    w.add_quant(p + "input_mix_weight_up.weight", rand_vec(rng, size_t(f) * d.mix_rank, 0.08f), 4, {f, d.mix_rank});
+    if (inject) {
+        w.add_f32(p + "block_inject_weight.weight", rand_vec(rng, size_t(d.streams) * f, 0.05f), {d.streams, f});
+    }
+}
+
+void write_moe(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng) {
+    w.add_f32(p + "gate.weight", rand_vec(rng, size_t(d.experts) * d.hidden, 0.1f), {d.experts, d.hidden});
+    w.add_f32(p + "shared_expert_gate.weight", rand_vec(rng, d.hidden, 0.1f), {d.hidden});
+    w.add_quant(p + "experts.gate_up_proj",
+                rand_vec(rng, size_t(d.experts) * 2 * d.inter * d.hidden, 0.08f),
+                3, {d.experts, 2 * d.inter, d.hidden});
+    w.add_quant(p + "experts.down_proj",
+                rand_vec(rng, size_t(d.experts) * d.hidden * d.inter, 0.08f),
+                3, {d.experts, d.hidden, d.inter});
+    w.add_quant(p + "shared_expert.gate_proj.weight", rand_vec(rng, size_t(d.shared_width) * d.hidden, 0.08f),
+                4, {d.shared_width, d.hidden});
+    w.add_quant(p + "shared_expert.up_proj.weight", rand_vec(rng, size_t(d.shared_width) * d.hidden, 0.08f),
+                4, {d.shared_width, d.hidden});
+    w.add_quant(p + "shared_expert.down_proj.weight", rand_vec(rng, size_t(d.hidden) * d.shared_width, 0.08f),
+                4, {d.hidden, d.shared_width});
+}
+
+void write_sparse(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng) {
+    const int qwidth = d.n_heads * d.head_dim;
+    const int kv = d.n_kv_heads * d.head_dim;
+    w.add_quant(p + "q_proj.weight", rand_vec(rng, size_t(2 * qwidth) * d.hidden, 0.08f), 4, {2 * qwidth, d.hidden});
+    w.add_quant(p + "k_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden});
+    w.add_quant(p + "v_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden});
+    w.add_quant(p + "indexer.index_qk_proj.weight",
+                rand_vec(rng, size_t(d.index_heads + 1) * d.index_dim * d.hidden, 0.08f),
+                4, {(d.index_heads + 1) * d.index_dim, d.hidden});
+    w.add_quant(p + "o_proj.weight", rand_vec(rng, size_t(d.hidden) * qwidth, 0.08f), 4, {d.hidden, qwidth});
+    w.add_f32(p + "q_norm.weight", rand_vec(rng, d.head_dim, 0.05f), {d.head_dim});
+    w.add_f32(p + "k_norm.weight", rand_vec(rng, d.head_dim, 0.05f), {d.head_dim});
+    w.add_f32(p + "indexer.q_layernorm.weight", rand_vec(rng, d.index_dim, 0.05f), {d.index_dim});
+    w.add_f32(p + "indexer.k_layernorm.weight", rand_vec(rng, d.index_dim, 0.05f), {d.index_dim});
+}
+
+void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d) {
+    std::filesystem::create_directories(dir);
+    std::mt19937 rng(20261209);
+    const int f = d.hidden * d.streams;
+    const int lin_w = 2 * d.lin_k_heads * d.lin_k_dim + d.lin_v_heads * d.lin_v_dim;
+    const int v_w = d.lin_v_heads * d.lin_v_dim;
+
+    auto base_cfg = [&](const char* arch) {
+        std::ostringstream s;
+        s << "{"
+          << "\"arch\":\"" << arch << "\","
+          << "\"hidden_size\":" << d.hidden << ","
+          << "\"num_hidden_layers\":" << d.n_layers << ","
+          << "\"vocab_size\":" << d.vocab << ","
+          << "\"num_attention_heads\":" << d.n_heads << ","
+          << "\"num_key_value_heads\":" << d.n_kv_heads << ","
+          << "\"head_dim\":" << d.head_dim << ","
+          << "\"rms_norm_eps\":1e-6,"
+          << "\"eos_token_id\":" << d.eos << ","
+          << "\"moe_intermediate_size\":" << d.inter << ","
+          << "\"rope_parameters\":{\"rope_theta\":1000000.0,\"partial_rotary_factor\":0.5},"
+          << "\"linear_num_key_heads\":" << d.lin_k_heads << ","
+          << "\"linear_num_value_heads\":" << d.lin_v_heads << ","
+          << "\"linear_key_head_dim\":" << d.lin_k_dim << ","
+          << "\"linear_value_head_dim\":" << d.lin_v_dim << ","
+          << "\"linear_conv_kernel_dim\":" << d.conv_k << ","
+          << "\"layer_types\":[\"linear_attention\",\"linear_attention\",\"linear_attention\",\"full_attention\"],"
+          << "\"hc_count\":" << d.streams << ","
+          << "\"hc_lowrank\":" << d.mix_rank << ","
+          << "\"num_experts\":" << d.experts << ","
+          << "\"num_experts_per_tok\":" << d.topk << ","
+          << "\"shared_expert_intermediate_size\":" << d.shared_width << ","
+          << "\"ple_embed_dim\":" << d.ple_width << ","
+          << "\"ple_conv_kernel_size\":" << d.ple_taps << ","
+          << "\"ngram_size\":" << d.ngram_size << ","
+          << "\"ple_layer_ids\":[3],"
+          << "\"indexer_n_heads\":" << d.index_heads << ","
+          << "\"indexer_kv_heads\":" << d.index_kv_heads << ","
+          << "\"indexer_head_dim\":" << d.index_dim << ","
+          << "\"indexer_compress_ratio\":" << d.index_group << ","
+          << "\"indexer_budget\":" << d.index_budget << ","
+          << "\"norm_topk_prob\":true"
+          << "}";
+        return s.str();
+    };
+
+    // 1. Main model
+    {
+        SyntheticQvWriter w(dir / "tiny-qwen4.qv");
+        const std::string lm = "model.language_model.";
+        w.add_quant(lm + "embed_tokens.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.1f), 4, {d.vocab, d.hidden});
+        w.add_quant("lm_head.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.25f), 4, {d.vocab, d.hidden});
+        write_mixer(w, lm + "hyper_connection_mixer.", d, false, rng);
+
+        for (int i = 0; i < d.n_layers; ++i) {
+            const std::string b = lm + "layers." + std::to_string(i) + ".";
+            write_mixer(w, b + "attn_hyper_connection.", d, true, rng);
+            write_mixer(w, b + "mlp_hyper_connection.", d, true, rng);
+            write_moe(w, b + "mlp.", d, rng);
+            if (i == 3) {
+                write_sparse(w, b + "self_attn.", d, rng);
+            } else {
+                const std::string la = b + "linear_attn.";
+                w.add_quant(la + "in_proj_qkv.weight", rand_vec(rng, size_t(lin_w) * d.hidden, 0.08f), 4, {lin_w, d.hidden});
+                w.add_quant(la + "in_proj_z.weight", rand_vec(rng, size_t(v_w) * d.hidden, 0.08f), 4, {v_w, d.hidden});
+                w.add_quant(la + "out_proj.weight", rand_vec(rng, size_t(d.hidden) * v_w, 0.08f), 4, {d.hidden, v_w});
+                w.add_f16(la + "in_proj_a.weight", rand_vec(rng, size_t(d.lin_v_heads) * d.hidden, 0.08f), {d.lin_v_heads, d.hidden});
+                w.add_f16(la + "in_proj_b.weight", rand_vec(rng, size_t(d.lin_v_heads) * d.hidden, 0.08f), {d.lin_v_heads, d.hidden});
+                w.add_f32(la + "conv1d.weight", rand_vec(rng, size_t(lin_w) * d.conv_k, 0.1f), {lin_w, d.conv_k});
+                w.add_f32(la + "A_log", rand_vec(rng, d.lin_v_heads, 0.3f), {d.lin_v_heads});
+                w.add_f32(la + "dt_bias", rand_vec(rng, d.lin_v_heads, 0.1f), {d.lin_v_heads});
+                w.add_f32(la + "norm.weight", rand_vec(rng, d.lin_v_dim, 0.05f), {d.lin_v_dim});
+            }
+            if (i == 2) {
+                const std::string p = b + "ple.";
+                w.add_quant(p + "key_proj.weight", rand_vec(rng, size_t(f) * d.ple_width, 0.08f), 4, {f, d.ple_width});
+                w.add_quant(p + "value_proj.weight", rand_vec(rng, size_t(d.hidden) * d.ple_width, 0.08f), 4, {d.hidden, d.ple_width});
+                w.add_f32(p + "norm_key.weight", rand_vec(rng, f, 0.05f), {f});
+                w.add_f32(p + "norm_query.weight", rand_vec(rng, f, 0.05f), {f});
+                w.add_f32(p + "norm_conv.weight", rand_vec(rng, f, 0.05f), {f});
+                w.add_f32(p + "conv1d.weight", rand_vec(rng, size_t(f) * d.ple_taps, 0.1f), {f, d.ple_taps});
+            }
+        }
+        w.write(base_cfg("qwen4_moe"));
+    }
+
+    // 2. N-gram sidecar
+    {
+        SyntheticQvWriter w(dir / "tiny-qwen4-ngram.qv");
+        w.add_quant("ngram.0", rand_vec(rng, size_t(d.ngram_rows) * d.row_width, 0.12f), 4, {d.ngram_rows, d.row_width});
+        std::ostringstream s;
+        s << "{"
+          << "\"arch\":\"qwen4_ngram\","
+          << "\"hidden_size\":" << d.hidden << ","
+          << "\"num_hidden_layers\":" << d.n_layers << ","
+          << "\"vocab_size\":" << d.vocab << ","
+          << "\"num_attention_heads\":" << d.n_heads << ","
+          << "\"num_key_value_heads\":" << d.n_kv_heads << ","
+          << "\"head_dim\":" << d.head_dim << ","
+          << "\"rms_norm_eps\":1e-6,"
+          << "\"eos_token_id\":" << d.eos << ","
+          << "\"ngram\":{"
+          << "\"multipliers\":[\"9223372036854775783\",\"433494437\",\"-3266489917\"],"
+          << "\"head_sizes\":[64,64],"
+          << "\"head_offsets\":[0,64],"
+          << "\"row_starts\":[0],"
+          << "\"total_rows\":" << d.ngram_rows << ","
+          << "\"row_width\":" << d.row_width
+          << "}}";
+        w.write(s.str());
+    }
+
+    // 3. MTP sidecar
+    {
+        SyntheticQvWriter w(dir / "tiny-qwen4-mtp.qv");
+        const std::string m0 = "mtp.layers.0.";
+        write_mixer(w, m0 + "attn_hyper_connection.", d, true, rng);
+        write_mixer(w, m0 + "mlp_hyper_connection.", d, true, rng);
+        write_moe(w, m0 + "mlp.", d, rng);
+        write_sparse(w, m0 + "self_attn.", d, rng);
+        write_mixer(w, "mtp.hyper_connection_mixer.", d, false, rng);
+        w.add_quant("mtp.fc_embedding.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden});
+        w.add_quant("mtp.fc_hidden.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden});
+        w.add_f32("mtp.pre_fc_norm_embedding.weight", rand_vec(rng, d.hidden, 0.05f), {d.hidden});
+        w.add_f32("mtp.pre_fc_norm_hidden.weight", rand_vec(rng, f, 0.05f), {f});
+        w.write(base_cfg("qwen4_mtp"));
+    }
+}
+
+double rel_err(const std::vector<float>& a, const std::vector<float>& b) {
+    double max_b = 0.0, max_d = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        max_b = std::max(max_b, double(std::fabs(b[i])));
+        max_d = std::max(max_d, double(std::fabs(a[i] - b[i])));
+    }
+    return max_d / (max_b + 1e-12);
+}
+
+struct GenResult {
+    std::vector<int> ids;
+    std::vector<float> logits;
+};
+
+GenResult generate(qv::Engine& eng, int pos, int count) {
+    GenResult out;
+    out.ids.push_back(eng.argmax());
+    std::vector<int> tail;
+    eng.decode_greedy(out.ids[0], pos, count - 1, tail, false);
+    out.ids.insert(out.ids.end(), tail.begin(), tail.end());
+    eng.step(out.ids.back(), pos + count - 1);
+    eng.logits(out.logits);
+    return out;
+}
+
+int argmax_host(const std::vector<float>& v) {
+    return int(std::max_element(v.begin(), v.end()) - v.begin());
+}
+
+} // namespace
+
+int main() try {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count == 0) {
+        std::printf("test_qwen4_prefill_ckpt: no CUDA device, skipped\n");
+        return 0;
+    }
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "qv_test_qwen4_prefill_ckpt";
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() {
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "");
+            set_env_var("QV_QWEN4_PREFILL_CHUNK", "");
+            set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "");
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{tmp_dir};
+
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    const ModelDims dims;
+    write_synthetic_model(tmp_dir, dims);
+    const auto mf = qv::ModelFile::open((tmp_dir / "tiny-qwen4.qv").string());
+
+    const std::vector<int> prompt = {
+        3, 17, 42, 99, 5, 11, 200, 14, 88, 255, 6, 71, 33, 120, 4, 19, 85, 62, 7, 103, 44, 12, 91, 28, 150
+    };
+    const std::vector<int> other = {
+        12, 55, 201, 4, 9, 17, 64, 31, 8, 199, 255, 1, 22, 49, 77, 102, 13, 66, 81, 15, 37, 94, 111, 18, 203
+    };
+    const int T = int(prompt.size());
+    const int split = 19; // not aligned to index_group=4, > index_budget=16 after T=25
+
+    int fails = 0;
+    auto check_cond = [&](const char* name, bool ok) {
+        std::printf("  %-48s %s\n", name, ok ? "PASS" : "FAIL");
+        if (!ok) ++fails;
+    };
+
+    std::vector<float> prev_ref_logits;
+    for (bool mtp : {false, true}) {
+        std::printf("Running Qwen4 prefill+checkpoint suite (mtp=%d)\n", int(mtp));
+
+        qv::EngineOptions opt;
+        opt.max_ctx = 64;
+        opt.n_seq = 1;
+        opt.mtp = mtp;
+        opt.mtp_depth = 1;
+
+        // Reference: single-token forward
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "0");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "");
+        auto ref_eng = qv::make_cuda_engine(mf, opt);
+        ref_eng->reset();
+        ref_eng->prefill(prompt.data(), T, 0);
+        std::vector<float> ref_pf_logits;
+        ref_eng->logits(ref_pf_logits);
+        if (prev_ref_logits.empty()) {
+            prev_ref_logits = ref_pf_logits;
+        } else {
+            check_cond("single-token prefill mtp=1 == mtp=0 exact", ref_pf_logits == prev_ref_logits);
+        }
+        const auto ref_gen = generate(*ref_eng, T, 8);
+
+        // Test 1a: single-chunk batched prefill vs single-token
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "64");
+        auto eng = qv::make_cuda_engine(mf, opt);
+        check_cond("has_checkpoint && has_kv_checkpoint", eng->has_checkpoint() && eng->has_kv_checkpoint());
+        eng->reset();
+        eng->prefill(prompt.data(), T, 0);
+        std::vector<float> batch_logits;
+        eng->logits(batch_logits);
+        const double err1 = rel_err(batch_logits, ref_pf_logits);
+        std::printf("    batched(25) vs single-token relerr=%.3e argmax=%d/%d\n",
+                    err1, argmax_host(batch_logits), argmax_host(ref_pf_logits));
+        check_cond("batched prefill logits relerr <= 2e-2", err1 <= 2e-2);
+        check_cond("batched prefill argmax match", argmax_host(batch_logits) == argmax_host(ref_pf_logits));
+
+        // Test 1b: multi-chunk batched prefill (8 + 8 + 8 + 1)
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "8");
+        auto eng_chunked = qv::make_cuda_engine(mf, opt);
+        eng_chunked->reset();
+        eng_chunked->prefill(prompt.data(), T, 0);
+        std::vector<float> chunk_logits;
+        eng_chunked->logits(chunk_logits);
+        const double err2 = rel_err(chunk_logits, ref_pf_logits);
+        std::printf("    chunked(8+8+8+1) vs single-token relerr=%.3e argmax=%d/%d\n",
+                    err2, argmax_host(chunk_logits), argmax_host(ref_pf_logits));
+        check_cond("chunked prefill logits relerr <= 2e-2", err2 <= 2e-2);
+        check_cond("chunked prefill greedy decode match", generate(*eng_chunked, T, 8).ids == ref_gen.ids);
+
+        // Test 2: L1 checkpoint bit-identical resume from split=19
+        eng->reset();
+        eng->prefill(prompt.data(), split, 0);
+        std::vector<uint8_t> ck1;
+        check_cond("L1 save_checkpoint", eng->save_checkpoint(ck1) && ck1.size() == eng->checkpoint_bytes());
+        eng->prefill(prompt.data() + split, T - split, split);
+        std::vector<uint8_t> kv2, ck2;
+        check_cond("L2 save_kv_prefix", eng->save_kv_prefix(kv2, T) && kv2.size() == eng->kv_checkpoint_bytes(T));
+        check_cond("L1 save_checkpoint end", eng->save_checkpoint(ck2));
+        const auto uninterrupted_gen = generate(*eng, T, 10);
+
+        // Trash the non-KV state with more steps, then L1 restore to split=19
+        check_cond("L1 restore_checkpoint", eng->restore_checkpoint(ck1));
+        eng->prefill(prompt.data() + split, T - split, split);
+        const auto l1_gen = generate(*eng, T, 10);
+        check_cond("L1 bit-identical greedy ids", l1_gen.ids == uninterrupted_gen.ids);
+        check_cond("L1 bit-identical logits", l1_gen.logits == uninterrupted_gen.logits);
+
+        // Test 3: L2 checkpoint bit-identical resume after trashing entire engine
+        eng->reset();
+        eng->prefill(other.data(), int(other.size()), 0);
+        (void)generate(*eng, int(other.size()), 6);
+        check_cond("L2 restore_kv_prefix", eng->restore_kv_prefix(kv2));
+        check_cond("L2 restore_checkpoint", eng->restore_checkpoint(ck2));
+        const auto l2_gen = generate(*eng, T, 10);
+        check_cond("L2 bit-identical greedy ids", l2_gen.ids == uninterrupted_gen.ids);
+        check_cond("L2 bit-identical logits", l2_gen.logits == uninterrupted_gen.logits);
+
+        // Test 4: Negative & edge cases
+        std::vector<uint8_t> bad;
+        check_cond("restore empty ckpt -> false", !eng->restore_checkpoint(bad));
+        check_cond("restore empty kv -> false", !eng->restore_kv_prefix(bad));
+        bad = ck1;
+        bad[0] ^= 0xFF;
+        check_cond("restore bad magic ckpt -> false", !eng->restore_checkpoint(bad));
+        bad = ck1;
+        bad.pop_back();
+        check_cond("restore truncated ckpt -> false", !eng->restore_checkpoint(bad));
+        bad = kv2;
+        bad[0] ^= 0xFF;
+        check_cond("restore bad magic kv -> false", !eng->restore_kv_prefix(bad));
+        check_cond("kv_checkpoint_bytes(-1) == 0", eng->kv_checkpoint_bytes(-1) == 0);
+        check_cond("kv_checkpoint_bytes(max+1) == 0", eng->kv_checkpoint_bytes(opt.max_ctx + 1) == 0);
+
+        std::vector<uint8_t> kv0, kv1;
+        check_cond("save_kv_prefix(0)", eng->save_kv_prefix(kv0, 0) && eng->restore_kv_prefix(kv0));
+        check_cond("save_kv_prefix(1)", eng->save_kv_prefix(kv1, 1) && eng->restore_kv_prefix(kv1));
+    }
+
+    // Test 5: Weight offload to mapped host RAM (QV_QWEN4_WEIGHT_VRAM_MIB=0)
+    {
+        std::printf("Running Qwen4 weight-offload suite (QV_QWEN4_WEIGHT_VRAM_MIB=0, mtp=1)\n");
+        set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "0");
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "16");
+
+        qv::EngineOptions opt;
+        opt.max_ctx = 64;
+        opt.n_seq = 1;
+        opt.mtp = true;
+        opt.mtp_depth = 1;
+        auto off_eng = qv::make_cuda_engine(mf, opt);
+        off_eng->reset();
+        off_eng->prefill(prompt.data(), split, 0);
+        std::vector<uint8_t> ck1;
+        check_cond("offload L1 save", off_eng->save_checkpoint(ck1));
+        off_eng->prefill(prompt.data() + split, T - split, split);
+        std::vector<uint8_t> kv2, ck2;
+        check_cond("offload L2 save", off_eng->save_kv_prefix(kv2, T) && off_eng->save_checkpoint(ck2));
+        const auto ref = generate(*off_eng, T, 8);
+
+        off_eng->reset();
+        off_eng->prefill(other.data(), int(other.size()), 0);
+        check_cond("offload L2 restore", off_eng->restore_kv_prefix(kv2) && off_eng->restore_checkpoint(ck2));
+        const auto got = generate(*off_eng, T, 8);
+        check_cond("offload L2 bit-identical ids+logits", got.ids == ref.ids && got.logits == ref.logits);
+    }
+
+    std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
+    return fails ? 1 : 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "UNCAUGHT EXCEPTION: %s\n", e.what());
+    return 1;
+}

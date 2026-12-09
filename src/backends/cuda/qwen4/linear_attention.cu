@@ -1,5 +1,6 @@
 #include "linear_attention.h"
 #include "../recurrent/gdn.h"
+#include "../recurrent/gdn_seq.h"
 
 #include <stdexcept>
 
@@ -31,6 +32,52 @@ void qwen4_linear_attention(const Qwen4LinearAttentionWeights& w,
     gdn_step(args, stream);
     xsum32(tmp.mixed, tmp.sums, value_width, stream);
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
+}
+
+void qwen4_linear_attention_seq(LinearPrefill& lp,
+                                const Qwen4LinearAttentionWeights& w,
+                                const Qwen4LinearAttentionSeqScratch& tmp,
+                                const __half* input_h, float* output,
+                                float* conv_state, float* recurrent_state,
+                                int T, int key_heads, int value_heads, float eps, cudaStream_t stream) {
+    if (T <= 0) return;
+    constexpr int head_dim = 128;
+    const int value_width = value_heads * head_dim;
+    if (key_heads <= 0 || value_heads <= 0 || value_heads % key_heads != 0 ||
+        w.qkv.N != (2 * key_heads + value_heads) * head_dim ||
+        w.z.N != value_width || w.out.K != value_width ||
+        w.alpha.N != value_heads || w.beta.N != value_heads ||
+        w.z.K != w.qkv.K || w.alpha.K != w.qkv.K || w.beta.K != w.qkv.K) {
+        throw std::invalid_argument("invalid Qwen4 linear attention dimensions");
+    }
+
+    linear_seq(lp, w.qkv, input_h, T, tmp.qkv, stream);
+    linear_seq(lp, w.z, input_h, T, tmp.z, stream);
+    linear_seq_dense(lp, w.alpha, input_h, T, tmp.alpha, stream);
+    linear_seq_dense(lp, w.beta, input_h, T, tmp.beta, stream);
+    conv_seq(tmp.qkv, w.conv, conv_state, tmp.convolved, w.qkv.N, T, stream);
+
+    GdnSeqArgs args{};
+    args.conv_out = tmp.convolved;
+    args.alpha = tmp.alpha;
+    args.beta_logit = tmp.beta;
+    args.A_neg = w.a_neg;
+    args.dt_bias = w.dt_bias;
+    args.z = tmp.z;
+    args.norm_w = w.norm;
+    args.state = recurrent_state;
+    args.out_h = tmp.mixed_h;
+    args.out_f = nullptr;
+    args.n_k_heads = key_heads;
+    args.n_v_heads = value_heads;
+    args.dk = head_dim;
+    args.dv = head_dim;
+    args.T = T;
+    args.eps = eps;
+    args.sigmoid_gate = true;
+    gdn_seq(args, stream);
+
+    linear_seq(lp, w.out, tmp.mixed_h, T, output, stream);
 }
 
 } // namespace qv::cuda

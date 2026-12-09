@@ -50,6 +50,78 @@ __global__ void append_values(const float* v, __half* cache, int width) {
     }
 }
 
+__global__ void normalize_projected_seq(const float* x, const float* scale,
+                                        int num_heads, int head_stride, int width,
+                                        Qwen4SparseConfig c, int pos0, int rope_offset,
+                                        float* output, __half* cache, int cache_offset) {
+    __shared__ float normalized[256];
+    __shared__ float reduction[32];
+    const int h = blockIdx.x;
+    const int t = blockIdx.y;
+    const int i = threadIdx.x;
+    const size_t token_stride = size_t(num_heads) * head_stride;
+    const float* input = x + size_t(t) * token_stride + size_t(h) * head_stride;
+    const float value = i < width ? input[i] : 0.0f;
+    const float sum = block_sum(value * value, reduction);
+    if (i < width) {
+        normalized[i] = value * rsqrtf(sum / width + c.eps) * scale[i];
+    }
+    __syncthreads();
+    if (i < width) {
+        const float result = rotate_component(normalized, i, c.rope_dim, pos0 + t + rope_offset, c.rope_theta);
+        if (cache) {
+            const size_t dst = (size_t(cache_offset + t) * num_heads + h) * width + i;
+            cache[dst] = __float2half(result);
+        } else {
+            const size_t dst = (size_t(t) * num_heads + h) * width + i;
+            output[dst] = result;
+        }
+    }
+}
+
+__global__ void append_values_seq(const float* v, __half* cache, int width, int pos0) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i < width) {
+        cache[size_t(pos0 + t) * width + i] = __float2half(v[size_t(t) * width + i]);
+    }
+}
+
+__global__ void append_index_key_seq(const float* index_qk, int index_qk_stride, int index_k_offset,
+                                     const float* scale, float* accumulator, float* compressed,
+                                     Qwen4SparseConfig c, int pos0, int T, int rope_offset) {
+    __shared__ float normalized[256];
+    __shared__ float reduction[32];
+    const int i = threadIdx.x;
+    float acc = (i < c.index_dim) ? accumulator[i] : 0.0f;
+    for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t;
+        const int slot = pos % c.group;
+        const float* key = index_qk + size_t(t) * index_qk_stride + index_k_offset;
+        float mean = 0.0f;
+        if (i < c.index_dim) {
+            acc = key[i] + (slot != 0 ? acc : 0.0f);
+            mean = acc / c.group;
+        }
+        if (slot != c.group - 1) {
+            continue;
+        }
+        const float sum = block_sum(mean * mean, reduction);
+        if (i < c.index_dim) {
+            normalized[i] = mean * rsqrtf(sum / c.index_dim + c.eps) * scale[i];
+        }
+        __syncthreads();
+        if (i < c.index_dim) {
+            compressed[size_t(pos / c.group) * c.index_dim + i] =
+                rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta);
+        }
+        __syncthreads();
+    }
+    if (i < c.index_dim) {
+        accumulator[i] = acc;
+    }
+}
+
 __global__ void append_index_key(const float* key, const float* scale, float* accumulator,
                                  float* compressed, Qwen4SparseConfig c, int pos, int rope_offset) {
     __shared__ float normalized[256];
@@ -151,8 +223,9 @@ __global__ void score_tokens(const float* q, const __half* keys, const int* ids,
     }
 }
 
-__global__ void combine_tokens(float* scores, const __half* values, const int* ids,
-                               const float* projected_q, float* mixed, Qwen4SparseConfig c, int count) {
+template <bool TO_HALF>
+__global__ void combine_tokens_impl(float* scores, const __half* values, const int* ids,
+                                    const float* projected_q, void* mixed_raw, Qwen4SparseConfig c, int count) {
     __shared__ float reduction[32];
     __shared__ float factors[2];
     const int head = blockIdx.x;
@@ -185,8 +258,24 @@ __global__ void combine_tokens(float* scores, const __half* values, const int* i
             result += row[i] * __half2float(values[(size_t(token) * c.kv_heads + kv) * c.head_dim + d]);
         }
         const float gate = projected_q[(2 * head + 1) * c.head_dim + d];
-        mixed[head * c.head_dim + d] = result * factors[1] / (1.0f + expf(-gate));
+        const float val = result * factors[1] / (1.0f + expf(-gate));
+        const size_t dst = size_t(head) * c.head_dim + d;
+        if constexpr (TO_HALF) {
+            reinterpret_cast<__half*>(mixed_raw)[dst] = __float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f));
+        } else {
+            reinterpret_cast<float*>(mixed_raw)[dst] = val;
+        }
     }
+}
+
+void combine_tokens_f(float* scores, const __half* values, const int* ids,
+                      const float* projected_q, float* mixed, Qwen4SparseConfig c, int count, cudaStream_t stream) {
+    combine_tokens_impl<false><<<c.heads, 256, 0, stream>>>(scores, values, ids, projected_q, mixed, c, count);
+}
+
+void combine_tokens_h(float* scores, const __half* values, const int* ids,
+                      const float* projected_q, __half* mixed_h, Qwen4SparseConfig c, int count, cudaStream_t stream) {
+    combine_tokens_impl<true><<<c.heads, 256, 0, stream>>>(scores, values, ids, projected_q, mixed_h, c, count);
 }
 
 } // namespace
@@ -258,9 +347,92 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
         ids = nullptr;
     }
     score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(tmp.q_norm, keys, ids, tmp.logits, c, count);
-    combine_tokens<<<c.heads, threads, 0, stream>>>(tmp.logits, values, ids, tmp.q, tmp.mixed, c, count);
+    combine_tokens_f(tmp.logits, values, ids, tmp.q, tmp.mixed, c, count, stream);
     xsum32(tmp.mixed, tmp.sums, w.out.K, stream);
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
+}
+
+void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                const Qwen4SparseSeqScratch& tmp, const __half* input_h, float* output,
+                                int pos0, int T, cudaStream_t stream,
+                                bool cache_only, int rope_offset) {
+    if (T <= 0) return;
+    constexpr int threads = 256;
+    if (pos0 < 0 || pos0 + T > state.capacity || c.kv_heads <= 0 || c.heads <= 0 || c.heads % c.kv_heads ||
+        c.head_dim <= 0 || c.head_dim > threads || c.index_dim <= 0 || c.index_dim > threads ||
+        c.index_heads <= 0 || c.group <= 0 || c.budget < c.group || c.rope_dim < 0 ||
+        c.rope_dim % 2 || c.rope_dim > std::min(c.index_dim, c.head_dim)) {
+        throw std::invalid_argument("invalid Qwen4 sparse attention seq dimensions or position");
+    }
+
+    const int kv_width = c.kv_heads * c.head_dim;
+    const int a = c.heads * c.head_dim;
+    const int index_qk_stride = (c.index_heads + 1) * c.index_dim;
+
+    if (!cache_only) linear_seq(lp, w.q, input_h, T, tmp.q, stream);
+    linear_seq(lp, w.k, input_h, T, tmp.k, stream);
+    linear_seq(lp, w.v, input_h, T, tmp.v, stream);
+    linear_seq(lp, w.index_qk, input_h, T, tmp.index_qk, stream);
+
+    if (!cache_only) {
+        normalize_projected_seq<<<dim3(c.heads, T), threads, 0, stream>>>(
+            tmp.q, w.q_scale, c.heads, 2 * c.head_dim, c.head_dim, c, pos0, rope_offset, tmp.q_norm, nullptr, 0);
+    }
+    normalize_projected_seq<<<dim3(c.kv_heads, T), threads, 0, stream>>>(
+        tmp.k, w.k_scale, c.kv_heads, c.head_dim, c.head_dim, c, pos0, rope_offset, nullptr, state.k, pos0);
+    append_values_seq<<<dim3((kv_width + threads - 1) / threads, T), threads, 0, stream>>>(
+        tmp.v, state.v, kv_width, pos0);
+    append_index_key_seq<<<1, threads, 0, stream>>>(
+        tmp.index_qk, index_qk_stride, c.index_heads * c.index_dim,
+        w.index_k_scale, state.index_sum, state.index_keys, c, pos0, T, rope_offset);
+    if (cache_only) return;
+
+    const int keep = c.budget / c.group;
+    const bool shared_gather = single_tmp.gathered_k != nullptr && ((pos0 + T) / c.group <= keep);
+    if (shared_gather) {
+        gather_kv<<<pos0 + T, threads, 0, stream>>>(state.k, state.v, nullptr, single_tmp.gathered_k, single_tmp.gathered_v, kv_width);
+    }
+
+    for (int t = 0; t < T; ++t) {
+        const int pos = pos0 + t;
+        const int groups = (pos + 1) / c.group;
+        const int* ids = nullptr;
+        int count = pos + 1;
+        if (groups > keep) {
+            count = keep * c.group + (pos + 1) % c.group;
+            normalize_projected<<<c.index_heads, threads, 0, stream>>>(
+                tmp.index_qk + size_t(t) * index_qk_stride, w.index_q_scale,
+                c.index_dim, c.index_dim, c, pos + rope_offset, single_tmp.index_q_norm, nullptr);
+            score_groups<<<(groups + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
+                single_tmp.index_q_norm, state.index_keys, single_tmp.group_ranks, c, groups);
+            size_t workspace_bytes = single_tmp.sort_workspace_bytes;
+            QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
+                single_tmp.sort_workspace, workspace_bytes, single_tmp.group_ranks, single_tmp.sorted_group_ranks,
+                groups, 0, 64, stream));
+            expand_selected<<<(count + threads - 1) / threads, threads, 0, stream>>>(
+                single_tmp.sorted_group_ranks, single_tmp.selected, keep * c.group, count, c.group, groups);
+            ids = single_tmp.selected;
+        }
+        const __half* keys = state.k;
+        const __half* values = state.v;
+        if (shared_gather) {
+            keys = single_tmp.gathered_k;
+            values = single_tmp.gathered_v;
+            ids = nullptr;
+        } else if (single_tmp.gathered_k) {
+            gather_kv<<<count, threads, 0, stream>>>(keys, values, ids, single_tmp.gathered_k, single_tmp.gathered_v, kv_width);
+            keys = single_tmp.gathered_k;
+            values = single_tmp.gathered_v;
+            ids = nullptr;
+        }
+        score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(
+            tmp.q_norm + size_t(t) * a, keys, ids, single_tmp.logits, c, count);
+        combine_tokens_h(single_tmp.logits, values, ids, tmp.q + size_t(t) * 2 * a,
+                         tmp.mixed_h + size_t(t) * a, c, count, stream);
+    }
+
+    linear_seq(lp, w.out, tmp.mixed_h, T, output, stream);
 }
 
 } // namespace qv::cuda

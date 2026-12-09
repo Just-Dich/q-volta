@@ -16,11 +16,16 @@ int main() {
 
     qv::Qwen4NgramIndex index(eos, multipliers, heads);
     std::array<int64_t, heads.size()> actual{};
+    std::vector<int32_t> saved;
     for (size_t i = 0; i < tokens.size(); ++i) {
         index.append(tokens[i], actual);
         if (actual != expected[i]) {
             std::cerr << "unexpected n-gram rows at token " << i << '\n';
             return 1;
+        }
+        if (i == 1) {
+            const auto st = index.state();
+            saved.assign(st.begin(), st.end());
         }
     }
 
@@ -28,6 +33,27 @@ int main() {
     index.append(tokens.front(), actual);
     if (actual != expected.front()) {
         std::cerr << "reset did not clear n-gram history\n";
+        return 1;
+    }
+
+    index.restore(saved);
+    for (size_t i = 2; i < tokens.size(); ++i) {
+        index.append(tokens[i], actual);
+        if (actual != expected[i]) {
+            std::cerr << "restore did not resume n-gram history at token " << i << '\n';
+            return 1;
+        }
+    }
+
+    bool threw = false;
+    try {
+        std::array<int32_t, 1> bad_state{0};
+        index.restore(bad_state);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        std::cerr << "restore accepted invalid state size\n";
         return 1;
     }
 }

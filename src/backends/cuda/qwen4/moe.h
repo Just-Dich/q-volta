@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../kernels/gemv.h"
+#include "../kernels/linear_prefill.h"
 #include <span>
 
 namespace qv::cuda {
@@ -24,6 +25,21 @@ struct Qwen4MoeScratch {
     float* act_sums;   // max(expert_width, shared_width) / 32
 };
 
+struct Qwen4MoeSeqScratch {
+    float* logits = nullptr;        // T * (experts + 1)
+    __half* x_e = nullptr;          // T * hidden
+    float* gate_up = nullptr;       // T * 2 * max(inter, shared_width)
+    __half* act_h = nullptr;        // T * max(inter, shared_width)
+    float* down = nullptr;          // T * hidden
+    int* tok_ids = nullptr;         // T * topk
+    float* tok_wts = nullptr;       // T * topk
+    float* shared_wts = nullptr;    // T
+    float* host_logits = nullptr;   // pinned T * (experts + 1)
+    int* host_tok_ids = nullptr;    // pinned T * topk
+    float* host_tok_wts = nullptr;  // pinned T * topk
+    float* host_shared_wts = nullptr; // pinned T
+};
+
 struct Qwen4ExpertRoute {
     int expert;
     float weight;
@@ -38,5 +54,10 @@ void qwen4_select_experts(std::span<const float> logits,
 void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
                const float* input, float* output, std::span<float> host_logits,
                std::span<Qwen4ExpertRoute> routes, bool normalize_topk, cudaStream_t stream);
+
+void qwen4_moe_seq(LinearPrefill& lp, const Qwen4MoeWeights& w,
+                   const Qwen4MoeSeqScratch& tmp,
+                   const float* input_f32, const __half* input_h, float* output,
+                   int T, int experts, int topk, bool normalize_topk, cudaStream_t stream);
 
 } // namespace qv::cuda

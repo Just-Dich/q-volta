@@ -1,6 +1,8 @@
 #include "gated_residual.h"
 #include "../kernels/elementwise.h"
 
+#include <stdexcept>
+
 namespace qv::cuda {
 namespace {
 
@@ -8,11 +10,47 @@ __device__ float sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+__device__ __forceinline__ float clamp_h(float x) {
+    return fminf(fmaxf(x, -65504.0f), 65504.0f);
+}
+
 __global__ void scale_silu(float* values, int n, int streams) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         const float x = values[i] / streams;
         values[i] = x * sigmoid(x);
+    }
+}
+
+__global__ void scale_silu_f16(const float* values, __half* out_h, int n, int streams) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float x = values[i] / streams;
+        out_h[i] = __float2half_rn(clamp_h(x * sigmoid(x)));
+    }
+}
+
+__global__ void rmsnorm_streams_seq(const float* input, const float* scale,
+                                    float* out_f, __half* out_h,
+                                    int streams, int hidden, float eps) {
+    __shared__ float reduction[32];
+    const int s = blockIdx.x;
+    const int t = blockIdx.y;
+    const int s_off = s * hidden;
+    const size_t offset = (size_t(t) * streams + s) * hidden;
+    const float* x = input + offset;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = x[i];
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum(ss, reduction) / hidden + eps);
+    float* yf = out_f + offset;
+    __half* yh = out_h + offset;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        const float v = x[i] * inv * scale[s_off + i];
+        yf[i] = v;
+        yh[i] = __float2half_rn(clamp_h(v));
     }
 }
 
@@ -29,6 +67,23 @@ __global__ void mix_streams(const float* normalized, const float* logits, float*
     }
 }
 
+__global__ void mix_streams_seq(const float* normalized, const float* logits,
+                                float* mixed, __half* mixed_h,
+                                int streams, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i >= hidden) return;
+    const size_t base = size_t(t) * streams * hidden;
+    float sum = 0.0f;
+    for (int j = 0; j < streams; ++j) {
+        const size_t index = base + size_t(j) * hidden + i;
+        sum += sigmoid(logits[index]) * normalized[index];
+    }
+    const float y = sum / streams;
+    if (mixed) mixed[size_t(t) * hidden + i] = y;
+    if (mixed_h) mixed_h[size_t(t) * hidden + i] = __float2half_rn(clamp_h(y));
+}
+
 __global__ void injection_gates(const float* weights, const float* normalized, float* gates,
                                 int streams, int features) {
     __shared__ float reduction[32];
@@ -43,11 +98,28 @@ __global__ void injection_gates(const float* weights, const float* normalized, f
     }
 }
 
+__global__ void apply_inject_gate(float* gates, int n, int streams) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        gates[i] = 2.0f * sigmoid(gates[i] / streams);
+    }
+}
+
 __global__ void inject_output(float* residual, const float* output, const float* injection,
                               int features, int hidden) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < features) {
         residual[i] += output[i % hidden] * injection[i / hidden];
+    }
+}
+
+__global__ void inject_output_seq(float* residual, const float* output, const float* injection,
+                                  int features, int streams, int hidden) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
+    if (i < features) {
+        residual[size_t(t) * features + i] +=
+            output[size_t(t) * hidden + (i % hidden)] * injection[size_t(t) * streams + (i / hidden)];
     }
 }
 
@@ -80,6 +152,49 @@ void qwen4_inject_residual(float* residual, const float* output, const float* in
     const int features = streams * hidden;
     inject_output<<<(features + threads - 1) / threads, threads, 0, stream>>>(
         residual, output, injection, features, hidden);
+}
+
+void qwen4_mix_residual_seq(LinearPrefill& lp, const Qwen4GatedResidualWeights& w,
+                            const Qwen4GatedResidualSeqScratch& tmp,
+                            const float* input, float* mixed, __half* mixed_h,
+                            float* injection, int T, int streams, int hidden,
+                            float eps, cudaStream_t stream) {
+    if (T <= 0) return;
+    constexpr int threads = 256;
+    const int features = streams * hidden;
+    rmsnorm_streams_seq<<<dim3(streams, T), threads, 0, stream>>>(
+        input, w.norm_scale, tmp.normalized, tmp.normalized_h, streams, hidden, eps);
+    linear_seq(lp, w.down, tmp.normalized_h, T, tmp.lowrank, stream);
+    const int n_low = T * w.down.N;
+    scale_silu_f16<<<(n_low + threads - 1) / threads, threads, 0, stream>>>(
+        tmp.lowrank, tmp.lowrank_h, n_low, streams);
+    linear_seq(lp, w.up, tmp.lowrank_h, T, tmp.mix_logits, stream);
+    mix_streams_seq<<<dim3((hidden + threads - 1) / threads, T), threads, 0, stream>>>(
+        tmp.normalized, tmp.mix_logits, mixed, mixed_h, streams, hidden);
+    if (w.inject) {
+        const float one = 1.0f, zero = 0.0f;
+        const cublasStatus_t st = cublasSgemm(
+            lp.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+            streams, T, features,
+            &one, w.inject, features,
+            tmp.normalized, features,
+            &zero, injection, streams);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            throw std::runtime_error("cuBLAS sgemm failed in qwen4_mix_residual_seq");
+        }
+        const int n_gates = T * streams;
+        apply_inject_gate<<<(n_gates + threads - 1) / threads, threads, 0, stream>>>(
+            injection, n_gates, streams);
+    }
+}
+
+void qwen4_inject_residual_seq(float* residual, const float* output, const float* injection,
+                               int T, int streams, int hidden, cudaStream_t stream) {
+    if (T <= 0) return;
+    constexpr int threads = 256;
+    const int features = streams * hidden;
+    inject_output_seq<<<dim3((features + threads - 1) / threads, T), threads, 0, stream>>>(
+        residual, output, injection, features, streams, hidden);
 }
 
 } // namespace qv::cuda

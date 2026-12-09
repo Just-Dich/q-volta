@@ -29,6 +29,13 @@ void Qwen4NgramIndex::reset() {
     std::fill(previous_.begin(), previous_.end(), eos_);
 }
 
+void Qwen4NgramIndex::restore(std::span<const int32_t> previous) {
+    if (previous.size() != previous_.size()) {
+        throw std::invalid_argument("invalid Qwen4 n-gram state size");
+    }
+    std::copy(previous.begin(), previous.end(), previous_.begin());
+}
+
 void Qwen4NgramIndex::append(int32_t token, std::span<int64_t> rows) {
     if (token < 0 || rows.size() != heads_.size()) {
         throw std::invalid_argument("invalid Qwen4 token or n-gram output size");

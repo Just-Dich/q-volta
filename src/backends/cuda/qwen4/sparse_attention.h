@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../kernels/gemv.h"
+#include "../kernels/linear_prefill.h"
 #include <cstdint>
 
 namespace qv::cuda {
@@ -44,6 +45,15 @@ struct Qwen4SparseScratch {
     size_t sort_workspace_bytes = 0;
 };
 
+struct Qwen4SparseSeqScratch {
+    float* q;        // T * 2 * heads * head_dim
+    float* k;        // T * kv_heads * head_dim
+    float* v;        // T * kv_heads * head_dim
+    float* index_qk; // T * (index_heads + 1) * index_dim
+    float* q_norm;   // T * heads * head_dim
+    __half* mixed_h; // T * heads * head_dim
+};
+
 size_t qwen4_sparse_sort_workspace_size(int groups);
 
 // The cache is written at pos. Callers provide contiguous positions per sequence.
@@ -52,5 +62,11 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
                             const float* input, float* output, int pos,
                             cudaStream_t stream,
                             bool cache_only = false, int rope_offset = 0);
+
+void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                const Qwen4SparseSeqScratch& tmp, const __half* input_h, float* output,
+                                int pos0, int T, cudaStream_t stream,
+                                bool cache_only = false, int rope_offset = 0);
 
 } // namespace qv::cuda
