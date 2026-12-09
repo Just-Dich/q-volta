@@ -146,6 +146,32 @@ void qwen4_mix_residual(const Qwen4GatedResidualWeights& w, const Qwen4GatedResi
     }
 }
 
+void qwen4_mix_residual_pair(const Qwen4GatedResidualWeights& w, const Qwen4GatedResidualScratch& tmp,
+                             const float* input, float* mixed, float* injection,
+                             int streams, int hidden, float eps, cudaStream_t stream) {
+    constexpr int threads = 256;
+    const int features = streams * hidden;
+    for (int t = 0; t < 2; ++t) {
+        for (int i = 0; i < streams; ++i) {
+            const int off = t * features + i * hidden;
+            rmsnorm(input + off, w.norm_scale + i * hidden, tmp.normalized + off,
+                    tmp.sums + off / 32, hidden, eps, stream);
+        }
+    }
+    gemv_q_pair(w.down, tmp.normalized, tmp.sums, tmp.lowrank,
+                tmp.normalized + features, tmp.sums + features / 32, tmp.lowrank + w.down.N, stream);
+    scale_silu<<<(2 * w.down.N + threads - 1) / threads, threads, 0, stream>>>(tmp.lowrank, 2 * w.down.N, streams);
+    xsum32(tmp.lowrank, tmp.sums, 2 * w.down.N, stream);
+    gemv_q_pair(w.up, tmp.lowrank, tmp.sums, tmp.mix_logits,
+                tmp.lowrank + w.down.N, tmp.sums + w.down.N / 32, tmp.mix_logits + features, stream);
+    mix_streams_seq<<<dim3((hidden + threads - 1) / threads, 2), threads, 0, stream>>>(
+        tmp.normalized, tmp.mix_logits, mixed, nullptr, streams, hidden);
+    if (w.inject && injection) {
+        injection_gates<<<streams, threads, 0, stream>>>(w.inject, tmp.normalized, injection, streams, features);
+        injection_gates<<<streams, threads, 0, stream>>>(w.inject, tmp.normalized + features, injection + streams, streams, features);
+    }
+}
+
 void qwen4_inject_residual(float* residual, const float* output, const float* injection,
                            int streams, int hidden, cudaStream_t stream) {
     constexpr int threads = 256;

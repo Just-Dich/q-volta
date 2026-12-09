@@ -784,6 +784,183 @@ int main() try {
         check_cond("cross-format L2 restore (int8 -> fp16) rejected", !eng_fp16->restore_kv_prefix(saved_int8_kv));
     }
 
+    // Test 8: Qwen4 real 2-token MTP verify_pair (greedy, constrained, speculative, fp16 & int8_4)
+    {
+        std::printf("Running Qwen4 real MTP verify_pair suite\n");
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "64");
+
+        struct MockConstraint final : qv::TokenConstraint {
+            int ban1 = -1, ban2 = -1, eog = -1;
+            MockConstraint(int b1, int b2, int e = -1) : ban1(b1), ban2(b2), eog(e) {}
+            bool awaiting() const override { return false; }
+            bool is_dead() const override { return false; }
+            bool is_eog(int tok) const override { return eog >= 0 && tok == eog; }
+            bool probe_allowed(int tok) const override { return tok != ban1 && tok != ban2; }
+            bool try_accept(int tok) override { return probe_allowed(tok); }
+            void mask_logits(float* logits, size_t n) override {
+                if (ban1 >= 0 && size_t(ban1) < n) logits[ban1] = -std::numeric_limits<float>::infinity();
+                if (ban2 >= 0 && size_t(ban2) < n) logits[ban2] = -std::numeric_limits<float>::infinity();
+            }
+        };
+
+        qv::EngineOptions o_plain;
+        o_plain.max_ctx = 64;
+        o_plain.n_seq = 1;
+        o_plain.mtp = false;
+        o_plain.kv_mode = 2;
+
+        qv::EngineOptions o_mtp = o_plain;
+        o_mtp.mtp = true;
+        o_mtp.mtp_depth = 1;
+
+        auto ref_plain = qv::make_cuda_engine(mf, o_plain);
+        check_cond("plain !has_speculative && !has_constrained",
+                   !ref_plain->has_speculative_decode() && !ref_plain->has_constrained_mtp());
+
+        for (int kv_m : {2, 4}) { // 2=fp16, 4=int8_4
+            const char* kname = kv_m == 4 ? "int8_4" : "fp16";
+            o_plain.kv_mode = kv_m;
+            o_mtp.kv_mode = kv_m;
+
+            auto eng_ref = qv::make_cuda_engine(mf, o_plain);
+            auto eng_mtp = qv::make_cuda_engine(mf, o_mtp);
+            check_cond((std::string("mtp(") + kname + ") has_spec && has_constrained").c_str(),
+                       eng_mtp->has_speculative_decode() && eng_mtp->has_constrained_mtp());
+
+            // 8a: Greedy exact parity (16 tokens) + post-decode step() + L2 resume
+            eng_ref->reset();
+            eng_ref->prefill(prompt.data(), T, 0);
+            int cur_ref = eng_ref->argmax();
+            std::vector<int> ref_ids{cur_ref};
+            for (int i = 0; i < 15; ++i) {
+                eng_ref->step(cur_ref, T + i);
+                cur_ref = eng_ref->argmax();
+                ref_ids.push_back(cur_ref);
+            }
+            eng_ref->step(cur_ref, T + 15);
+            std::vector<float> ref_logits;
+            eng_ref->logits(ref_logits);
+
+            eng_mtp->reset();
+            eng_mtp->prefill(prompt.data(), T, 0);
+            int first_mtp = eng_mtp->argmax();
+            std::vector<int> mtp_tail;
+            eng_mtp->decode_greedy(first_mtp, T, 15, mtp_tail, false);
+            std::vector<int> mtp_ids{first_mtp};
+            mtp_ids.insert(mtp_ids.end(), mtp_tail.begin(), mtp_tail.end());
+            eng_mtp->step(mtp_ids.back(), T + 15);
+            std::vector<float> mtp_logits;
+            eng_mtp->logits(mtp_logits);
+
+            qv::MtpStats ms;
+            eng_mtp->mtp_stats(ms);
+            std::printf("    MTP(%s) greedy: cycles=%ld drafted=%ld accepted=%ld plain=%ld\n",
+                        kname, ms.cycles, ms.drafted, ms.accepted, ms.plain_steps);
+            check_cond((std::string("mtp(") + kname + ") greedy verify cycles > 0").c_str(),
+                       ms.cycles > 0 && ms.drafted > 0);
+            check_cond((std::string("mtp(") + kname + ") greedy ids == plain").c_str(),
+                       mtp_ids == ref_ids);
+            check_cond((std::string("mtp(") + kname + ") greedy logits == plain").c_str(),
+                       mtp_logits == ref_logits);
+
+            // L2 checkpoint after MTP decode must resume identically
+            std::vector<uint8_t> ck, kv;
+            check_cond((std::string("mtp(") + kname + ") L1/L2 save post-decode").c_str(),
+                       eng_mtp->save_checkpoint(ck) && eng_mtp->save_kv_prefix(kv, T + 16));
+            const auto after_mtp = generate(*eng_mtp, T + 16, 4);
+            eng_mtp->reset();
+            eng_mtp->prefill(other.data(), int(other.size()), 0);
+            check_cond((std::string("mtp(") + kname + ") L1/L2 restore post-decode").c_str(),
+                       eng_mtp->restore_kv_prefix(kv) && eng_mtp->restore_checkpoint(ck));
+            const auto resumed = generate(*eng_mtp, T + 16, 4);
+            check_cond((std::string("mtp(") + kname + ") L2 resume bit-identical").c_str(),
+                       resumed.ids == after_mtp.ids && resumed.logits == after_mtp.logits);
+
+            // 8b: Constrained greedy parity (ban 2 predicted tokens)
+            MockConstraint mc_ref(ref_ids[1], ref_ids[2]);
+            eng_ref->reset();
+            eng_ref->prefill(prompt.data(), T, 0);
+            int cur_c = eng_ref->argmax();
+            std::vector<int> ref_c_tail;
+            eng_ref->decode_greedy_constrained(cur_c, T, 14, ref_c_tail, &mc_ref);
+
+            MockConstraint mc_mtp(ref_ids[1], ref_ids[2]);
+            eng_mtp->reset();
+            eng_mtp->prefill(prompt.data(), T, 0);
+            int cur_cm = eng_mtp->argmax();
+            std::vector<int> mtp_c_tail;
+            eng_mtp->decode_greedy_constrained(cur_cm, T, 14, mtp_c_tail, &mc_mtp);
+            eng_ref->step(ref_c_tail.back(), T + 14);
+            eng_mtp->step(mtp_c_tail.back(), T + 14);
+            eng_ref->logits(ref_logits);
+            eng_mtp->logits(mtp_logits);
+            check_cond((std::string("mtp(") + kname + ") constrained greedy == plain").c_str(),
+                       cur_cm == cur_c && mtp_c_tail == ref_c_tail && mtp_logits == ref_logits);
+
+            // EOG early-stop parity (keep the same bans so ref_c_tail[4] is reached)
+            if (ref_c_tail.size() >= 6) {
+                MockConstraint eog_ref(ref_ids[1], ref_ids[2], ref_c_tail[4]);
+                MockConstraint eog_mtp(ref_ids[1], ref_ids[2], ref_c_tail[4]);
+                eng_ref->reset();
+                eng_ref->prefill(prompt.data(), T, 0);
+                std::vector<int> eog_r, eog_m;
+                eng_ref->decode_greedy_constrained(eng_ref->argmax(), T, 14, eog_r, &eog_ref);
+                eng_mtp->reset();
+                eng_mtp->prefill(prompt.data(), T, 0);
+                eng_mtp->decode_greedy_constrained(eng_mtp->argmax(), T, 14, eog_m, &eog_mtp);
+                check_cond((std::string("mtp(") + kname + ") constrained EOG stop").c_str(),
+                           eog_r.size() == 5 && eog_m == eog_r);
+            }
+
+            // 8c: Speculative & constrained speculative sampling (temp=1.2 exercises both accept & reject)
+            qv::SpecSamplingParams ssp;
+            ssp.temperature = 1.2f;
+            ssp.top_k = 0;
+            ssp.top_p = 1.0f;
+            ssp.min_p = 0.0f;
+            ssp.seed = 42;
+
+            eng_mtp->reset();
+            eng_mtp->prefill(prompt.data(), T, 0);
+            int s_first = eng_mtp->argmax();
+            qv::MtpStats ms_before, ms_after;
+            eng_mtp->mtp_stats(ms_before);
+            std::vector<int> spec_out;
+            eng_mtp->decode_speculative(s_first, T, 16, ssp, spec_out);
+            eng_mtp->mtp_stats(ms_after);
+            bool valid_spec = (spec_out.size() == 16);
+            for (int id : spec_out) {
+                if (id < 0 || id >= dims.vocab) valid_spec = false;
+            }
+            const long d_cyc = ms_after.cycles - ms_before.cycles;
+            const long d_acc = ms_after.accepted - ms_before.accepted;
+            std::printf("    MTP(%s) spec(T=1.2): cycles=%ld accepted=%ld\n", kname, d_cyc, d_acc);
+            check_cond((std::string("mtp(") + kname + ") speculative valid & cycles & accept").c_str(),
+                       valid_spec && d_cyc > 0 && d_acc > 0);
+
+            // Constrained speculative must never emit banned tokens and keep mtp_cache valid
+            MockConstraint mc_spec(ref_ids[1], spec_out[0]);
+            eng_mtp->reset();
+            eng_mtp->prefill(prompt.data(), T, 0);
+            std::vector<int> cspec_out;
+            eng_mtp->decode_speculative_constrained(eng_mtp->argmax(), T, 14, ssp, cspec_out, &mc_spec);
+            bool valid_cspec = (cspec_out.size() == 14);
+            for (int id : cspec_out) {
+                if (!mc_spec.probe_allowed(id) || id < 0 || id >= dims.vocab) valid_cspec = false;
+            }
+            check_cond((std::string("mtp(") + kname + ") constrained speculative valid").c_str(),
+                       valid_cspec);
+            // Following step + L2 resume confirms seq.position & seq.mtp_cache remain consistent
+            check_cond((std::string("mtp(") + kname + ") post-spec L2 save/restore").c_str(),
+                       eng_mtp->save_checkpoint(ck) && eng_mtp->save_kv_prefix(kv, T + 14) &&
+                       eng_mtp->restore_kv_prefix(kv) && eng_mtp->restore_checkpoint(ck));
+            const auto post_spec = generate(*eng_mtp, T + 14, 4);
+            check_cond((std::string("mtp(") + kname + ") post-spec decode valid").c_str(),
+                       post_spec.ids.size() == 4);
+        }
+    }
+
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
     return fails ? 1 : 0;
 } catch (const std::exception& e) {

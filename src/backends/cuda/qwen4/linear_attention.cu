@@ -34,6 +34,58 @@ void qwen4_linear_attention(const Qwen4LinearAttentionWeights& w,
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
 }
 
+void qwen4_linear_attention_pair(const Qwen4LinearAttentionWeights& w,
+                                 const Qwen4LinearAttentionScratch& tmp,
+                                 const float* input, float* output, float* conv_state, float* recurrent_state,
+                                 float* snap_conv, float* snap_rec,
+                                 int key_heads, int value_heads, float eps, cudaStream_t stream) {
+    constexpr int head_dim = 128;
+    const int hidden = w.qkv.K;
+    const int value_width = value_heads * head_dim;
+    if (key_heads <= 0 || value_heads <= 0 || value_heads % key_heads != 0 ||
+        w.qkv.N != (2 * key_heads + value_heads) * head_dim ||
+        w.z.N != value_width || w.out.K != value_width ||
+        w.alpha.N != value_heads || w.beta.N != value_heads ||
+        w.z.K != hidden || w.alpha.K != hidden || w.beta.K != hidden) {
+        throw std::invalid_argument("invalid Qwen4 linear attention pair dimensions");
+    }
+
+    xsum32(input, tmp.sums, 2 * hidden, stream);
+    gemv_q_pair(w.qkv, input, tmp.sums, tmp.qkv,
+                input + hidden, tmp.sums + hidden / 32, tmp.qkv + w.qkv.N, stream);
+    gemv_q_pair(w.z, input, tmp.sums, tmp.z,
+                input + hidden, tmp.sums + hidden / 32, tmp.z + value_width, stream);
+    gemv_f16_dual(w.alpha, w.beta, input, tmp.alpha, tmp.beta, stream, 2);
+
+    // Token 0
+    conv_step(tmp.qkv, w.conv, conv_state, tmp.convolved, w.qkv.N, stream);
+    GdnStepArgs args0{tmp.convolved, tmp.alpha, tmp.beta, w.a_neg, w.dt_bias, tmp.z, w.norm,
+                      recurrent_state, tmp.mixed, key_heads, value_heads, head_dim, head_dim, eps, {}};
+    args0.sigmoid_gate = true;
+    gdn_step(args0, stream);
+
+    if (snap_conv) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(snap_conv, conv_state, size_t(w.qkv.N) * 3 * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+    }
+    if (snap_rec) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(snap_rec, recurrent_state, size_t(value_heads) * head_dim * head_dim * sizeof(float),
+                                      cudaMemcpyDeviceToDevice, stream));
+    }
+
+    // Token 1
+    conv_step(tmp.qkv + w.qkv.N, w.conv, conv_state, tmp.convolved + w.qkv.N, w.qkv.N, stream);
+    GdnStepArgs args1{tmp.convolved + w.qkv.N, tmp.alpha + value_heads, tmp.beta + value_heads,
+                      w.a_neg, w.dt_bias, tmp.z + value_width, w.norm,
+                      recurrent_state, tmp.mixed + value_width, key_heads, value_heads, head_dim, head_dim, eps, {}};
+    args1.sigmoid_gate = true;
+    gdn_step(args1, stream);
+
+    xsum32(tmp.mixed, tmp.sums, 2 * value_width, stream);
+    gemv_q_pair(w.out, tmp.mixed, tmp.sums, output,
+                tmp.mixed + value_width, tmp.sums + value_width / 32, output + hidden, stream);
+}
+
 void qwen4_linear_attention_seq(LinearPrefill& lp,
                                 const Qwen4LinearAttentionWeights& w,
                                 const Qwen4LinearAttentionSeqScratch& tmp,

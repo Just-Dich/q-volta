@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <string_view>
 #include <utility>
 
@@ -240,6 +241,13 @@ public:
                 throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
             }
         }
+        for (auto& layer : layers_) {
+            if (layer.sparse) ++n_sparse_;
+            else ++n_linear_;
+            if (layer.ple) ++n_ple_;
+        }
+        ngram_len_ = ngrams_ ? int(ngrams_->make_index().state().size()) : 0;
+
         allocate_workspaces();
 
         if (opt_.max_ctx >= 32768) {
@@ -258,13 +266,6 @@ public:
                 keep_index_on_device_ = index_bytes <= (free_bytes - reserve - recurrent_bytes) / index_copies;
             }
         }
-
-        for (auto& layer : layers_) {
-            if (layer.sparse) ++n_sparse_;
-            else ++n_linear_;
-            if (layer.ple) ++n_ple_;
-        }
-        ngram_len_ = ngrams_ ? int(ngrams_->make_index().state().size()) : 0;
 
         for (int i = 0; i < opt_.n_seq; ++i) {
             sequences_.emplace_back(ngrams_.get());
@@ -339,34 +340,262 @@ public:
         }
     }
 
+    bool has_speculative_decode() const override { return opt_.mtp; }
+    bool has_constrained_mtp() const override { return opt_.mtp; }
+
     void decode_greedy(int first, int pos, int count, std::vector<int>& out, bool) override {
-        if (count < 0 || pos < 0 || pos > opt_.max_ctx || count > opt_.max_ctx - pos) {
+        decode_greedy_constrained(first, pos, count, out, nullptr);
+    }
+
+    void decode_greedy_constrained(int first, int start_pos, int count, std::vector<int>& out,
+                                   TokenConstraint* tc) override {
+        if (count < 0 || start_pos < 0 || start_pos > opt_.max_ctx || count > opt_.max_ctx - start_pos) {
             throw std::out_of_range("Qwen4 decode exceeds context");
         }
         out.clear();
+        if (count == 0) return;
         out.reserve(count);
-        int token = first;
-        for (int i = 0; i < count; ++i) {
-            const bool proposed = forward(token, pos + i, true, true);
-            int verified;
-            if (proposed) {
-                const auto stream = stream_.value;
-                int winners[2];
-                cuda::argmax(sequence().logits, cfg_.vocab, arg_, stream);
-                cuda::argmax(mtp_logits_, cfg_.vocab, arg_ + 1, stream);
-                check(cudaMemcpyAsync(winners, arg_, sizeof(winners), cudaMemcpyDeviceToHost, stream));
-                sync();
-                verified = winners[0];
-                ++mtp_stats_.cycles;
-                ++mtp_stats_.drafted;
-                if (winners[1] == verified) ++mtp_stats_.accepted;
-            } else {
-                verified = argmax();
-                ++mtp_stats_.plain_steps;
+
+        const int V = cfg_.vocab;
+        const int h = cfg_.hidden;
+        const int f = features();
+        const auto stream = stream_.value;
+
+        if (!opt_.mtp) {
+            int tok = first;
+            for (int i = 0; i < count; ++i) {
+                forward(tok, start_pos + i, true, false);
+                int cand = argmax();
+                if (tc && !tc->try_accept(cand)) {
+                    cand = masked_argmax_from_gpu(sequence().logits, tc);
+                    (void)tc->try_accept(cand);
+                }
+                out.push_back(cand);
+                tok = cand;
+                if (tc && (tc->is_eog(cand) || tc->is_dead())) break;
             }
-            token = verified;
-            out.push_back(token);
+            return;
         }
+
+        auto& seq = sequence();
+        int cur = first;
+        int p = start_pos;
+        int produced = 0;
+        while (produced < count) {
+            const int rem = count - produced;
+            if (p == 0 || p + 2 > opt_.max_ctx || rem < 2) {
+                forward(cur, p, true, false);
+                int cand = argmax();
+                if (tc && !tc->try_accept(cand)) {
+                    cand = masked_argmax_from_gpu(seq.logits, tc);
+                    (void)tc->try_accept(cand);
+                }
+                out.push_back(cand);
+                ++produced;
+                ++mtp_stats_.plain_steps;
+                cur = cand;
+                ++p;
+                if (tc && (tc->is_eog(cand) || tc->is_dead())) break;
+                continue;
+            }
+
+            mtp_step(seq, cur, seq.last_hidden, p - 1, true);
+            cuda::argmax(mtp_logits_, V, v_arg_, stream);
+            int draft = 0;
+            check(cudaMemcpyAsync(&draft, v_arg_, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            sync();
+
+            verify_pair(cur, draft, p);
+            cuda::argmax(v_logits_, V, v_arg_, stream);
+            cuda::argmax(v_logits_ + V, V, v_arg_ + 1, stream);
+            int winners[2] = {};
+            check(cudaMemcpyAsync(winners, v_arg_, sizeof(winners), cudaMemcpyDeviceToHost, stream));
+            sync();
+
+            ++mtp_stats_.cycles;
+            ++mtp_stats_.drafted;
+
+            int tok0 = winners[0];
+            if (tc && !tc->try_accept(tok0)) {
+                tok0 = masked_argmax_from_gpu(v_logits_, tc);
+                (void)tc->try_accept(tok0);
+            }
+            if (tok0 == draft) {
+                ++mtp_stats_.accepted;
+                out.push_back(draft);
+                ++produced;
+                if (tc && (tc->is_eog(draft) || tc->is_dead())) {
+                    rollback_to_t0(seq, p);
+                    check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    break;
+                }
+                int bonus = winners[1];
+                if (tc && !tc->try_accept(bonus)) {
+                    bonus = masked_argmax_from_gpu(v_logits_ + V, tc);
+                    (void)tc->try_accept(bonus);
+                }
+                out.push_back(bonus);
+                ++produced;
+                check(cudaMemcpyAsync(seq.logits, v_logits_ + V, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(seq.last_hidden, v_residual_ + f, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                mtp_step(seq, draft, v_residual_, p, false);
+                cur = bonus;
+                p += 2;
+                if (tc && (tc->is_eog(bonus) || tc->is_dead())) break;
+            } else {
+                out.push_back(tok0);
+                ++produced;
+                rollback_to_t0(seq, p);
+                check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                cur = tok0;
+                p += 1;
+                if (tc && (tc->is_eog(tok0) || tc->is_dead())) break;
+            }
+        }
+        (void)h;
+        sync();
+    }
+
+    void decode_speculative(int first, int start_pos, int n, const SpecSamplingParams& sp,
+                            std::vector<int>& out) override {
+        decode_speculative_constrained(first, start_pos, n, sp, out, nullptr);
+    }
+
+    void decode_speculative_constrained(int first, int start_pos, int n, const SpecSamplingParams& sp,
+                                        std::vector<int>& out, TokenConstraint* tc) override {
+        if (n < 0 || start_pos < 0 || start_pos > opt_.max_ctx || n > opt_.max_ctx - start_pos) {
+            throw std::out_of_range("Qwen4 speculative decode exceeds context");
+        }
+        if (sp.temperature <= 0.0f) {
+            decode_greedy_constrained(first, start_pos, n, out, tc);
+            return;
+        }
+        out.clear();
+        if (n == 0) return;
+        out.reserve(n);
+
+        const int V = cfg_.vocab;
+        const int f = features();
+        const auto stream = stream_.value;
+        std::mt19937_64 rng(sp.seed);
+
+        if (!opt_.mtp) {
+            SpecDist dist;
+            int tok = first;
+            for (int i = 0; i < n; ++i) {
+                forward(tok, start_pos + i, true, false);
+                logits(h_sfull_);
+                build_dist_dense(h_sfull_.data(), V, sp, dist, tc);
+                tok = sample_dist(dist, rng);
+                if (tc) (void)tc->try_accept(tok);
+                out.push_back(tok);
+                if (tc && (tc->is_eog(tok) || tc->is_dead())) break;
+            }
+            return;
+        }
+
+        const float margin = spec_candidate_margin(sp);
+        GpuDraftParams gp;
+        if (sp.min_p > 0.0f && sp.min_keep <= 1) {
+            gp.margin = std::max(3.5f, -std::log(sp.min_p) + 0.1f);
+        } else {
+            gp.margin = std::clamp(7.5f * sp.temperature, 4.0f, 9.0f);
+        }
+        gp.temperature = sp.temperature;
+        gp.top_k = sp.top_k;
+        gp.top_p = sp.top_p;
+        gp.min_p = sp.min_p;
+        gp.min_keep = sp.min_keep;
+        gp.max_extract = SPEC_MAX_CAND;
+
+        auto& seq = sequence();
+        int cur = first;
+        int p = start_pos;
+        int produced = 0;
+        SpecDist q_dist, p0, p1;
+
+        while (produced < n) {
+            const int rem = n - produced;
+            if (p == 0 || p + 2 > opt_.max_ctx || rem < 2) {
+                forward(cur, p, true, false);
+                build_dists_from_gpu(seq.logits, 1, sp, &p0, tc);
+                const int tok = sample_dist(p0, rng);
+                if (tc) (void)tc->try_accept(tok);
+                out.push_back(tok);
+                ++produced;
+                ++mtp_stats_.plain_steps;
+                cur = tok;
+                ++p;
+                if (tc && (tc->is_eog(tok) || tc->is_dead())) break;
+                continue;
+            }
+
+            mtp_step(seq, cur, seq.last_hidden, p - 1, true);
+            sample_draft_gpu(mtp_logits_, V, gp, rng(), d_scand_id_, d_scand_val_, d_smeta_,
+                             d_dq_id_, d_dq_prob_, d_dq_cnt_, d_draft_, stream);
+            check(cudaMemcpyAsync(h_draft_, d_draft_, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(h_dq_cnt_, d_dq_cnt_, sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(h_dq_id_, d_dq_id_, size_t(DRAFT_MAX_CAND) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(h_dq_prob_, d_dq_prob_, size_t(DRAFT_MAX_CAND) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+            sync();
+
+            const int draft = h_draft_[0];
+            const int qc = std::clamp(h_dq_cnt_[0], 0, DRAFT_MAX_CAND);
+            q_dist.dense = false;
+            q_dist.dn.clear();
+            q_dist.sp.resize(size_t(qc));
+            for (int i = 0; i < qc; ++i) q_dist.sp[size_t(i)] = {h_dq_id_[i], h_dq_prob_[i]};
+            std::sort(q_dist.sp.begin(), q_dist.sp.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+
+            verify_pair(cur, draft, p);
+            if (margin >= 0.0f) extract_gpu_rows(v_logits_, 2, margin);
+            else sync();
+
+            ++mtp_stats_.cycles;
+            ++mtp_stats_.drafted;
+
+            build_dist_for_row(v_logits_, 0, margin, sp, tc, p0);
+            if (spec_accept(p0, q_dist, draft, rng)) {
+                ++mtp_stats_.accepted;
+                out.push_back(draft);
+                ++produced;
+                if (tc) {
+                    (void)tc->try_accept(draft);
+                    if (tc->is_eog(draft) || tc->is_dead()) {
+                        rollback_to_t0(seq, p);
+                        check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        break;
+                    }
+                }
+                build_dist_for_row(v_logits_, 1, margin, sp, tc, p1);
+                const int bonus = sample_dist(p1, rng);
+                if (tc) (void)tc->try_accept(bonus);
+                out.push_back(bonus);
+                ++produced;
+                check(cudaMemcpyAsync(seq.logits, v_logits_ + V, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(seq.last_hidden, v_residual_ + f, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                mtp_step(seq, draft, v_residual_, p, false);
+                cur = bonus;
+                p += 2;
+                if (tc && (tc->is_eog(bonus) || tc->is_dead())) break;
+            } else {
+                const int tok0 = sample_residual(p0, q_dist, rng);
+                if (tc) (void)tc->try_accept(tok0);
+                out.push_back(tok0);
+                ++produced;
+                rollback_to_t0(seq, p);
+                check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                cur = tok0;
+                p += 1;
+                if (tc && (tc->is_eog(tok0) || tc->is_dead())) break;
+            }
+        }
+        sync();
     }
 
     void mtp_stats(MtpStats& out) const override { out = mtp_stats_; }
@@ -676,9 +905,28 @@ private:
     Qwen4PleScratch ple_tmp_{};
     float *residual_ = nullptr, *mixed_ = nullptr, *branch_ = nullptr, *injection_ = nullptr;
     int *token_ = nullptr, *arg_ = nullptr;
-    std::vector<float> router_logits_, host_hidden_, host_logits_, host_prefill_logits_;
-    std::vector<Qwen4ExpertRoute> routes_;
+    std::vector<float> router_logits_, host_hidden_, host_logits_, host_prefill_logits_, host_logits_pair_, h_sfull_;
+    std::vector<Qwen4ExpertRoute> routes_, routes0_, routes1_;
+    std::vector<int64_t> rows0_, rows1_;
+    std::vector<int32_t> snap_ngram_;
     int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0;
+
+    // 2-token MTP verify & speculative sampling state (allocated only when opt_.mtp)
+    static constexpr int SPEC_MAX_CAND = 4096;
+    static constexpr int SPEC_FAST_SLICE = 64;
+    Qwen4GatedResidualScratch v_mix_tmp_{};
+    Qwen4MoeScratch v_moe_tmp_{};
+    Qwen4LinearAttentionScratch v_lin_tmp_{};
+    Qwen4SparseScratch v_sparse_tmp_{};
+    Qwen4PleScratch v_ple_tmp_{};
+    float *v_residual_ = nullptr, *v_mixed_ = nullptr, *v_branch_ = nullptr, *v_inj_ = nullptr, *v_logits_ = nullptr;
+    int *v_tok_ = nullptr, *v_arg_ = nullptr;
+    float *snap_conv_ = nullptr, *snap_rec_ = nullptr, *snap_ple_ = nullptr, *snap_index_sum_ = nullptr;
+    int *d_scand_id_ = nullptr, *d_dq_id_ = nullptr, *d_dq_cnt_ = nullptr, *d_draft_ = nullptr;
+    float *d_scand_val_ = nullptr, *d_dq_prob_ = nullptr;
+    CandMeta *d_smeta_ = nullptr, *h_smeta_ = nullptr;
+    int *h_scand_id_ = nullptr, *h_dq_id_ = nullptr, *h_dq_cnt_ = nullptr, *h_draft_ = nullptr;
+    float *h_scand_val_ = nullptr, *h_dq_prob_ = nullptr;
 
     // Batched prefill state (lazily allocated)
     CudaStorage pf_storage_;
@@ -1136,6 +1384,75 @@ private:
                         state_.alloc<uint32_t>((heads * max_codes_stride + 3) / 4),
                         state_.alloc<__half2>((heads * max_meta_stride + 3) / 4)};
         }
+
+        if (opt_.mtp) {
+            v_residual_ = ff(2 * size_t(f));
+            v_mixed_ = ff(2 * size_t(h));
+            v_branch_ = ff(2 * size_t(h));
+            v_inj_ = ff(2 * size_t(q.streams));
+            v_tok_ = state_.alloc<int>(2);
+            v_logits_ = ff(2 * size_t(c.vocab));
+            v_arg_ = state_.alloc<int>(2);
+
+            v_mix_tmp_ = {ff(2 * size_t(f)), ff(2 * size_t(q.mix_rank)), ff(2 * size_t(f)),
+                          ff(2 * size_t(std::max(f, q.mix_rank) / 32))};
+            v_moe_tmp_ = {ff(2 * size_t(q.experts + 1)), ff(2 * size_t(2 * expert_width)),
+                          ff(2 * size_t(expert_width)), ff(2 * size_t(h)),
+                          ff(2 * size_t(h / 32)), ff(2 * size_t(expert_width / 32))};
+            host_logits_pair_.resize(2 * size_t(q.experts + 1));
+            routes0_.resize(q.topk);
+            routes1_.resize(q.topk);
+
+            v_lin_tmp_ = {ff(2 * size_t(linear_width())), ff(2 * size_t(linear_width())),
+                          ff(2 * size_t(v)), ff(2 * size_t(c.lin_v_heads)),
+                          ff(2 * size_t(c.lin_v_heads)), ff(2 * size_t(v)),
+                          ff(2 * size_t(std::max(h, v) / 32))};
+            v_sparse_tmp_ = {ff(2 * size_t(2 * a)), ff(2 * size_t(k)), ff(2 * size_t(k)),
+                             ff(2 * size_t((q.index_heads + 1) * q.index_dim)),
+                             ff(2 * size_t(a)), nullptr, nullptr, nullptr,
+                             ff(2 * size_t(a)), ff(2 * size_t(std::max(h, a) / 32))};
+
+            if (ngrams_) {
+                const int row = ngrams_->row_width();
+                const size_t heads = rows_.size();
+                const size_t total_rows = 2 * heads;
+                const size_t max_codes_stride = size_t(row);
+                const size_t max_meta_stride = size_t(row / 64) * 4;
+                uint8_t *v_ple_h_codes = nullptr, *v_ple_h_meta = nullptr;
+                (void)host_cache_.alloc<uint8_t>(total_rows * max_codes_stride, &v_ple_h_codes);
+                (void)host_cache_.alloc<uint8_t>(total_rows * max_meta_stride, &v_ple_h_meta);
+                v_ple_tmp_ = {ple_tmp_.row_codes, ple_tmp_.row_meta, ple_tmp_.zero,
+                              ff(2 * size_t(q.ple_width)), ff(2 * size_t(q.ple_width) / 32),
+                              ff(2 * size_t(f)), ff(2 * size_t(f)), ff(2 * size_t(f)),
+                              ff(2 * size_t(h)), ff(2 * size_t(f)), ff(2 * size_t(f)),
+                              v_ple_h_codes, v_ple_h_meta, max_codes_stride, max_meta_stride,
+                              state_.alloc<uint32_t>((total_rows * max_codes_stride + 3) / 4),
+                              state_.alloc<__half2>((total_rows * max_meta_stride + 3) / 4)};
+                rows0_.resize(heads);
+                rows1_.resize(heads);
+                snap_ngram_.resize(size_t(ngram_len_));
+            }
+
+            snap_conv_ = ff(size_t(n_linear_) * size_t(linear_width()) * 3);
+            snap_rec_ = ff(size_t(n_linear_) * size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim);
+            snap_ple_ = ff(size_t(n_ple_) * size_t(q.ple_taps - 1) * q.ple_dilation * f);
+            snap_index_sum_ = ff(size_t(n_sparse_) * q.index_dim);
+
+            d_scand_id_ = state_.alloc<int>(2 * SPEC_MAX_CAND);
+            d_scand_val_ = state_.alloc<float>(2 * SPEC_MAX_CAND);
+            d_smeta_ = state_.alloc<CandMeta>(2);
+            d_dq_id_ = state_.alloc<int>(DRAFT_MAX_CAND);
+            d_dq_prob_ = state_.alloc<float>(DRAFT_MAX_CAND);
+            d_dq_cnt_ = state_.alloc<int>(1);
+            d_draft_ = state_.alloc<int>(1);
+            (void)host_cache_.alloc<CandMeta>(2, &h_smeta_);
+            (void)host_cache_.alloc<int>(2 * SPEC_MAX_CAND, &h_scand_id_);
+            (void)host_cache_.alloc<float>(2 * SPEC_MAX_CAND, &h_scand_val_);
+            (void)host_cache_.alloc<int>(DRAFT_MAX_CAND, &h_dq_id_);
+            (void)host_cache_.alloc<float>(DRAFT_MAX_CAND, &h_dq_prob_);
+            (void)host_cache_.alloc<int>(1, &h_dq_cnt_);
+            (void)host_cache_.alloc<int>(1, &h_draft_);
+        }
     }
 
     Qwen4SparseState allocate_sparse(int cap, SparseHostView& host_view) {
@@ -1520,6 +1837,214 @@ private:
             mtp_prefill_chunk(seq, tokens, n, pos0);
         }
         seq.position += n;
+    }
+
+    int masked_argmax_from_gpu(const float* d_logits, TokenConstraint* tc) {
+        const int V = cfg_.vocab;
+        sync();
+        if (int(h_sfull_.size()) < V) h_sfull_.resize(V);
+        check(cudaMemcpyAsync(h_sfull_.data(), d_logits, size_t(V) * sizeof(float), cudaMemcpyDeviceToHost, stream_.value));
+        sync();
+        tc->mask_logits(h_sfull_.data(), size_t(V));
+        return int(std::max_element(h_sfull_.data(), h_sfull_.data() + V) - h_sfull_.data());
+    }
+
+    void extract_gpu_rows(const float* d_logits_base, int n_rows, float margin) {
+        const int V = cfg_.vocab;
+        const auto stream = stream_.value;
+        extract_top_candidates_batch(d_logits_base, V, n_rows, margin, SPEC_MAX_CAND,
+                                     d_scand_id_, d_scand_val_, d_smeta_, stream);
+        check(cudaMemcpyAsync(h_smeta_, d_smeta_, size_t(n_rows) * sizeof(CandMeta), cudaMemcpyDeviceToHost, stream));
+        for (int t = 0; t < n_rows; ++t) {
+            check(cudaMemcpyAsync(h_scand_id_ + size_t(t) * SPEC_MAX_CAND,
+                                  d_scand_id_ + size_t(t) * SPEC_MAX_CAND,
+                                  size_t(SPEC_FAST_SLICE) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+            check(cudaMemcpyAsync(h_scand_val_ + size_t(t) * SPEC_MAX_CAND,
+                                  d_scand_val_ + size_t(t) * SPEC_MAX_CAND,
+                                  size_t(SPEC_FAST_SLICE) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+        }
+        sync();
+        bool any_tail = false;
+        for (int t = 0; t < n_rows; ++t) {
+            const int cnt = h_smeta_[t].count;
+            if (cnt > SPEC_FAST_SLICE && cnt <= SPEC_MAX_CAND) {
+                const int rem = cnt - SPEC_FAST_SLICE;
+                check(cudaMemcpyAsync(h_scand_id_ + size_t(t) * SPEC_MAX_CAND + SPEC_FAST_SLICE,
+                                      d_scand_id_ + size_t(t) * SPEC_MAX_CAND + SPEC_FAST_SLICE,
+                                      size_t(rem) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+                check(cudaMemcpyAsync(h_scand_val_ + size_t(t) * SPEC_MAX_CAND + SPEC_FAST_SLICE,
+                                      d_scand_val_ + size_t(t) * SPEC_MAX_CAND + SPEC_FAST_SLICE,
+                                      size_t(rem) * sizeof(float), cudaMemcpyDeviceToHost, stream));
+                any_tail = true;
+            }
+        }
+        if (any_tail) sync();
+    }
+
+    void build_dist_for_row(const float* d_logits_base, int row, float margin,
+                            const SpecSamplingParams& sp, TokenConstraint* tc, SpecDist& out_dist) {
+        const int V = cfg_.vocab;
+        bool ok = false;
+        if (margin >= 0.0f) {
+            const CandMeta& md = h_smeta_[row];
+            ok = md.count > 0 && md.count <= SPEC_MAX_CAND &&
+                 build_dist_from_candidates(h_scand_id_ + size_t(row) * SPEC_MAX_CAND,
+                                            h_scand_val_ + size_t(row) * SPEC_MAX_CAND,
+                                            md.count, md.mx, double(md.sum_exp), sp, out_dist, tc, margin);
+        }
+        if (!ok) {
+            if (int(h_sfull_.size()) < V) h_sfull_.resize(V);
+            check(cudaMemcpyAsync(h_sfull_.data(), d_logits_base + size_t(row) * V,
+                                  size_t(V) * sizeof(float), cudaMemcpyDeviceToHost, stream_.value));
+            sync();
+            build_dist_dense(h_sfull_.data(), V, sp, out_dist, tc);
+        }
+    }
+
+    void build_dists_from_gpu(const float* d_logits_base, int n_rows, const SpecSamplingParams& sp,
+                              SpecDist* out_dists, TokenConstraint* tc = nullptr) {
+        const float margin = spec_candidate_margin(sp);
+        if (margin >= 0.0f) extract_gpu_rows(d_logits_base, n_rows, margin);
+        else sync();
+        for (int t = 0; t < n_rows; ++t) build_dist_for_row(d_logits_base, t, margin, sp, tc, out_dists[t]);
+    }
+
+    void mtp_step(Sequence& seq, int token, const float* prev_hidden, int mtp_pos, bool propose) {
+        const int h = cfg_.hidden, streams = cfg_.qwen4.streams;
+        const float eps = cfg_.eps;
+        const auto stream = stream_.value;
+        const auto& layer = mtp_layer_;
+        check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
+        embed(embeddings_, token_, branch_, stream);
+        rmsnorm(branch_, mtp_embed_norm_, mixed_, mix_tmp_.sums, h, eps, stream);
+        gemv_q(mtp_embed_, mixed_, mix_tmp_.sums, mtp_embedding_, nullptr, stream);
+        for (int j = 0; j < streams; ++j) {
+            const int offset = j * h;
+            rmsnorm(prev_hidden + offset, mtp_hidden_norm_ + offset,
+                    mixed_, mix_tmp_.sums, h, eps, stream);
+            gemv_q(mtp_hidden_, mixed_, mix_tmp_.sums, residual_ + offset, nullptr, stream);
+        }
+        add_embedding<<<(features() + 255) / 256, 256, 0, stream>>>(
+            residual_, mtp_embedding_, features(), h);
+        qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+        qwen4_sparse_attention(mtp_sparse_, layer.qsa, seq.mtp_cache, sparse_tmp_, mixed_, branch_, mtp_pos,
+                               stream, !propose, 1);
+        if (!propose) return;
+        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+        qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+        qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, cfg_.qwen4.normalize_topk, stream);
+        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+        qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mtp_head_input_, nullptr, streams, h, eps, stream);
+        xsum32(mtp_head_input_, mtp_head_sums_, h, stream);
+        gemv_q(lm_head_, mtp_head_input_, mtp_head_sums_, mtp_logits_, nullptr, stream);
+    }
+
+    void rollback_to_t0(Sequence& seq, int pos) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const auto stream = stream_.value;
+        const int f = features();
+        if (seq.index) {
+            seq.index->restore(snap_ngram_);
+        }
+        const size_t conv_elems = size_t(linear_width()) * 3;
+        const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
+        const size_t ple_elems = size_t(q.ple_taps - 1) * q.ple_dilation * f;
+        size_t lin_i = 0, sp_i = 0, ple_i = 0;
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& L = layers_[i];
+            auto& ls = seq.layers[i];
+            if (L.ple) {
+                if (ple_elems) {
+                    check(cudaMemcpyAsync(ls.ple_history, snap_ple_ + ple_i * ple_elems,
+                                          ple_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                }
+                ++ple_i;
+            }
+            if (L.sparse) {
+                check(cudaMemcpyAsync(ls.qsa.index_sum, snap_index_sum_ + sp_i * q.index_dim,
+                                      size_t(q.index_dim) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                ++sp_i;
+            } else {
+                check(cudaMemcpyAsync(ls.conv, snap_conv_ + lin_i * conv_elems,
+                                      conv_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                check(cudaMemcpyAsync(ls.recurrent, snap_rec_ + lin_i * rec_elems,
+                                      rec_elems * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                ++lin_i;
+            }
+        }
+        seq.position = pos + 1;
+    }
+
+    void verify_pair(int t0, int t1, int pos) {
+        auto& seq = sequence();
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        if (pos != seq.position || pos < 0 || pos + 2 > opt_.max_ctx ||
+            t0 < 0 || t0 >= c.vocab || t1 < 0 || t1 >= c.vocab) {
+            throw std::out_of_range("Qwen4 verify_pair range error");
+        }
+        const auto stream = stream_.value;
+        const int h = c.hidden, f = features();
+        constexpr int threads = 256;
+
+        host_hidden_.clear();
+        const int pair[2] = {t0, t1};
+        check(cudaMemcpyAsync(v_tok_, pair, sizeof(pair), cudaMemcpyHostToDevice, stream));
+        embed(embeddings_, v_tok_, v_branch_, stream);
+        embed(embeddings_, v_tok_ + 1, v_branch_ + h, stream);
+        broadcast_streams_seq<<<dim3((h + threads - 1) / threads, 2), threads, 0, stream>>>(
+            v_branch_, v_residual_, q.streams, h);
+
+        const size_t conv_elems = size_t(linear_width()) * 3;
+        const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
+        const size_t ple_elems = size_t(q.ple_taps - 1) * q.ple_dilation * f;
+        size_t lin_i = 0, sp_i = 0, ple_i = 0;
+
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& layer = layers_[i];
+            auto& cache = seq.layers[i];
+            if (layer.ple) {
+                seq.index->append(t0, rows0_);
+                const auto st = seq.index->state();
+                std::copy(st.begin(), st.end(), snap_ngram_.begin());
+                seq.index->append(t1, rows1_);
+                qwen4_ple_pair(layer.ple_weights, v_ple_tmp_, *ngrams_, rows0_, rows1_,
+                               v_residual_, cache.ple_history,
+                               ple_elems ? (snap_ple_ + ple_i * ple_elems) : nullptr,
+                               q.streams, h, pos, c.eps, stream);
+                ++ple_i;
+            }
+            qwen4_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
+                                    q.streams, h, c.eps, stream);
+            if (layer.sparse) {
+                qwen4_sparse_attention_pair(sparse_, layer.qsa, cache.qsa, sparse_tmp_, v_sparse_tmp_,
+                                            v_mixed_, v_branch_, snap_index_sum_ + sp_i * q.index_dim,
+                                            pos, stream);
+                ++sp_i;
+            } else {
+                qwen4_linear_attention_pair(layer.linear, v_lin_tmp_, v_mixed_, v_branch_,
+                                            cache.conv, cache.recurrent,
+                                            snap_conv_ + lin_i * conv_elems,
+                                            snap_rec_ + lin_i * rec_elems,
+                                            c.lin_k_heads, c.lin_v_heads, c.eps, stream);
+                ++lin_i;
+            }
+            qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+
+            qwen4_mix_residual_pair(layer.mlp_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
+                                    q.streams, h, c.eps, stream);
+            qwen4_moe_pair(layer.mlp, v_moe_tmp_, v_mixed_, v_branch_, host_logits_pair_,
+                           routes0_, routes1_, q.normalize_topk, stream);
+            qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+        }
+
+        qwen4_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_mixed_, nullptr,
+                                q.streams, h, c.eps, stream);
+        xsum32(v_mixed_, v_mix_tmp_.sums, 2 * h, stream);
+        gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,
+                    v_mixed_ + h, v_mix_tmp_.sums + h / 32, v_logits_ + c.vocab, stream);
+        seq.position += 2;
     }
 
     bool draft(Sequence& seq, int pos, bool propose) {

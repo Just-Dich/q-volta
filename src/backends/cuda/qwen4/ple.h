@@ -61,6 +61,12 @@ void qwen4_ple(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
                float* residual, float* history, int streams, int hidden,
                int pos, float eps, cudaStream_t stream);
 
+void qwen4_ple_pair(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
+                    const Qwen4NgramTable& table, std::span<const int64_t> rows0,
+                    std::span<const int64_t> rows1, float* residual, float* history,
+                    float* snap_history, int streams, int hidden,
+                    int pos0, float eps, cudaStream_t stream);
+
 void qwen4_ple_seq(LinearPrefill& lp, const Qwen4PleWeights& w,
                    const Qwen4PleSeqScratch& tmp,
                    const Qwen4NgramTable& table, std::span<const int64_t> rows,

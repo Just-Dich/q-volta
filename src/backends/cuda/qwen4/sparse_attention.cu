@@ -393,7 +393,7 @@ void launch_gather_kv(const uint8_t* keys, const uint8_t* values, const int* ids
 }
 
 void launch_store_kv_step(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
-                          const Qwen4SparseState& state, const Qwen4SparseScratch& tmp,
+                          const Qwen4SparseState& state, const float* k_in, const float* v_in,
                           int pos, int rope_offset, cudaStream_t stream) {
     constexpr int threads = 256;
     const int kv_width = c.kv_heads * c.head_dim;
@@ -403,15 +403,15 @@ void launch_store_kv_step(const Qwen4SparseConfig& c, const Qwen4SparseWeights& 
     switch (state.k_fmt) {
         case Qwen4KvFmt::Fp16:
             normalize_projected_k<Qwen4KvFmt::Fp16><<<c.kv_heads, threads, 0, stream>>>(
-                tmp.k, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
+                k_in, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
             break;
         case Qwen4KvFmt::Int8:
             normalize_projected_k<Qwen4KvFmt::Int8><<<c.kv_heads, threads, 0, stream>>>(
-                tmp.k, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
+                k_in, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
             break;
         case Qwen4KvFmt::Int4:
             normalize_projected_k<Qwen4KvFmt::Int4><<<c.kv_heads, threads, 0, stream>>>(
-                tmp.k, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
+                k_in, w.k_scale, c.head_dim, c.head_dim, kv_width, c, pos + rope_offset, k_row);
             break;
     }
     const int n_groups = kv_width / 32;
@@ -419,15 +419,15 @@ void launch_store_kv_step(const Qwen4SparseConfig& c, const Qwen4SparseWeights& 
     switch (state.v_fmt) {
         case Qwen4KvFmt::Fp16:
             append_values<<<(kv_width + threads - 1) / threads, threads, 0, stream>>>(
-                tmp.v, reinterpret_cast<__half*>(state.v + size_t(pos) * v_row_bytes), kv_width);
+                v_in, reinterpret_cast<__half*>(state.v + size_t(pos) * v_row_bytes), kv_width);
             break;
         case Qwen4KvFmt::Int8:
             append_values_quant_seq<Qwen4KvFmt::Int8><<<dim3((n_groups + warps - 1) / warps, 1), threads, 0, stream>>>(
-                tmp.v, state.v, v_row_bytes, kv_width, pos);
+                v_in, state.v, v_row_bytes, kv_width, pos);
             break;
         case Qwen4KvFmt::Int4:
             append_values_quant_seq<Qwen4KvFmt::Int4><<<dim3((n_groups + warps - 1) / warps, 1), threads, 0, stream>>>(
-                tmp.v, state.v, v_row_bytes, kv_width, pos);
+                v_in, state.v, v_row_bytes, kv_width, pos);
             break;
     }
 }
@@ -541,6 +541,47 @@ void combine_tokens_h(float* scores, const __half* values, const int* ids,
     combine_tokens_impl<true><<<c.heads, 256, 0, stream>>>(scores, values, ids, projected_q, mixed_h, c, count);
 }
 
+void attend_sparse_token(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                       const Qwen4SparseState& state, const Qwen4SparseScratch& tmp,
+                       const float* q_proj, const float* q_norm, const float* index_qk,
+                       float* mixed_out, int pos, int rope_offset, cudaStream_t stream) {
+    constexpr int threads = 256;
+    const int kv_width = c.kv_heads * c.head_dim;
+    const int groups = (pos + 1) / c.group;
+    const int keep = c.budget / c.group;
+    const int* ids = nullptr;
+    int count = pos + 1;
+    if (groups > keep) {
+        count = keep * c.group + (pos + 1) % c.group;
+        normalize_projected<<<c.index_heads, threads, 0, stream>>>(
+            index_qk, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, tmp.index_q_norm, nullptr);
+        score_groups<<<(groups + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
+            tmp.index_q_norm, state.index_keys, tmp.group_ranks, c, groups);
+        size_t workspace_bytes = tmp.sort_workspace_bytes;
+        QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
+            tmp.sort_workspace, workspace_bytes, tmp.group_ranks, tmp.sorted_group_ranks,
+            groups, 0, 64, stream));
+        expand_selected<<<(count + threads - 1) / threads, threads, 0, stream>>>(
+            tmp.sorted_group_ranks, tmp.selected, keep * c.group, count, c.group, groups);
+        ids = tmp.selected;
+    }
+
+    const __half* keys = nullptr;
+    const __half* values = nullptr;
+    if (tmp.gathered_k) {
+        launch_gather_kv(state.k, state.v, ids, tmp.gathered_k, tmp.gathered_v, count, kv_width,
+                         state.k_fmt, state.v_fmt, stream);
+        keys = tmp.gathered_k;
+        values = tmp.gathered_v;
+        ids = nullptr;
+    } else {
+        keys = reinterpret_cast<const __half*>(state.k);
+        values = reinterpret_cast<const __half*>(state.v);
+    }
+    score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(q_norm, keys, ids, tmp.logits, c, count);
+    combine_tokens_f(tmp.logits, values, ids, q_proj, mixed_out, c, count, stream);
+}
+
 } // namespace
 
 size_t qwen4_sparse_sort_workspace_size(int groups) {
@@ -570,7 +611,6 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
     if (!cache_only && kv_quant && (!tmp.gathered_k || !tmp.gathered_v)) {
         throw std::invalid_argument("quantized Qwen4 KV cache requires gathered_k/gathered_v buffers");
     }
-    const int kv_width = c.kv_heads * c.head_dim;
     xsum32(input, tmp.sums, w.q.K, stream);
     if (!cache_only) gemv_q(w.q, input, tmp.sums, tmp.q, nullptr, stream);
     gemv_q(w.k, input, tmp.sums, tmp.k, nullptr, stream);
@@ -581,46 +621,76 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
         normalize_projected<<<c.heads, threads, 0, stream>>>(
             tmp.q, w.q_scale, 2 * c.head_dim, c.head_dim, c, pos + rope_offset, tmp.q_norm, nullptr);
     }
-    launch_store_kv_step(c, w, state, tmp, pos, rope_offset, stream);
+    launch_store_kv_step(c, w, state, tmp.k, tmp.v, pos, rope_offset, stream);
     append_index_key<<<1, threads, 0, stream>>>(
         tmp.index_qk + c.index_heads * c.index_dim, w.index_k_scale, state.index_sum, state.index_keys, c, pos, rope_offset);
     if (cache_only) return;
 
-    const int groups = (pos + 1) / c.group;
-    const int keep = c.budget / c.group;
-    const int* ids = nullptr;
-    int count = pos + 1;
-    if (groups > keep) {
-        count = keep * c.group + (pos + 1) % c.group;
-        normalize_projected<<<c.index_heads, threads, 0, stream>>>(
-            tmp.index_qk, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, tmp.index_q_norm, nullptr);
-        score_groups<<<(groups + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
-            tmp.index_q_norm, state.index_keys, tmp.group_ranks, c, groups);
-        size_t workspace_bytes = tmp.sort_workspace_bytes;
-        QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
-            tmp.sort_workspace, workspace_bytes, tmp.group_ranks, tmp.sorted_group_ranks,
-            groups, 0, 64, stream));
-        expand_selected<<<(count + threads - 1) / threads, threads, 0, stream>>>(
-            tmp.sorted_group_ranks, tmp.selected, keep * c.group, count, c.group, groups);
-        ids = tmp.selected;
-    }
-
-    const __half* keys = nullptr;
-    const __half* values = nullptr;
-    if (tmp.gathered_k) {
-        launch_gather_kv(state.k, state.v, ids, tmp.gathered_k, tmp.gathered_v, count, kv_width,
-                         state.k_fmt, state.v_fmt, stream);
-        keys = tmp.gathered_k;
-        values = tmp.gathered_v;
-        ids = nullptr;
-    } else {
-        keys = reinterpret_cast<const __half*>(state.k);
-        values = reinterpret_cast<const __half*>(state.v);
-    }
-    score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(tmp.q_norm, keys, ids, tmp.logits, c, count);
-    combine_tokens_f(tmp.logits, values, ids, tmp.q, tmp.mixed, c, count, stream);
+    attend_sparse_token(c, w, state, tmp, tmp.q, tmp.q_norm, tmp.index_qk, tmp.mixed, pos, rope_offset, stream);
     xsum32(tmp.mixed, tmp.sums, w.out.K, stream);
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
+}
+
+void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                 const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                 const Qwen4SparseScratch& pair_tmp, const float* input, float* output,
+                                 float* snap_index_sum, int pos0, cudaStream_t stream,
+                                 int rope_offset) {
+    constexpr int threads = 256;
+    if (pos0 < 0 || pos0 + 2 > state.capacity || c.kv_heads <= 0 || c.heads <= 0 || c.heads % c.kv_heads ||
+        c.head_dim <= 0 || c.head_dim > threads || c.index_dim <= 0 || c.index_dim > threads ||
+        c.index_heads <= 0 || c.group <= 0 || c.budget < c.group || c.rope_dim < 0 ||
+        c.rope_dim % 2 || c.rope_dim > std::min(c.index_dim, c.head_dim)) {
+        throw std::invalid_argument("invalid Qwen4 sparse attention pair dimensions or position");
+    }
+    const bool kv_quant = (state.k_fmt != Qwen4KvFmt::Fp16 || state.v_fmt != Qwen4KvFmt::Fp16);
+    if (kv_quant && (c.head_dim % 32 != 0)) {
+        throw std::invalid_argument("quantized Qwen4 KV cache requires head_dim divisible by 32");
+    }
+    if (kv_quant && (!single_tmp.gathered_k || !single_tmp.gathered_v)) {
+        throw std::invalid_argument("quantized Qwen4 KV cache requires gathered_k/gathered_v buffers");
+    }
+
+    const int kv_width = c.kv_heads * c.head_dim;
+    const int a = c.heads * c.head_dim;
+    const int in_k = w.q.K;
+    const int q_n = w.q.N;
+    const int idx_n = w.index_qk.N;
+
+    xsum32(input, pair_tmp.sums, 2 * in_k, stream);
+    gemv_q_pair(w.q, input, pair_tmp.sums, pair_tmp.q,
+                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.q + q_n, stream);
+    gemv_q_pair(w.k, input, pair_tmp.sums, pair_tmp.k,
+                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.k + kv_width, stream);
+    gemv_q_pair(w.v, input, pair_tmp.sums, pair_tmp.v,
+                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.v + kv_width, stream);
+    gemv_q_pair(w.index_qk, input, pair_tmp.sums, pair_tmp.index_qk,
+                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.index_qk + idx_n, stream);
+
+    for (int t = 0; t < 2; ++t) {
+        const int pos = pos0 + t;
+        const float* q_t = pair_tmp.q + size_t(t) * q_n;
+        const float* k_t = pair_tmp.k + size_t(t) * kv_width;
+        const float* v_t = pair_tmp.v + size_t(t) * kv_width;
+        const float* iqk_t = pair_tmp.index_qk + size_t(t) * idx_n;
+        float* qnorm_t = pair_tmp.q_norm + size_t(t) * a;
+        float* mixed_t = pair_tmp.mixed + size_t(t) * a;
+
+        normalize_projected<<<c.heads, threads, 0, stream>>>(
+            q_t, w.q_scale, 2 * c.head_dim, c.head_dim, c, pos + rope_offset, qnorm_t, nullptr);
+        launch_store_kv_step(c, w, state, k_t, v_t, pos, rope_offset, stream);
+        append_index_key<<<1, threads, 0, stream>>>(
+            iqk_t + c.index_heads * c.index_dim, w.index_k_scale, state.index_sum, state.index_keys, c, pos, rope_offset);
+        if (t == 0 && snap_index_sum) {
+            QV_CUDA_CHECK(cudaMemcpyAsync(snap_index_sum, state.index_sum, size_t(c.index_dim) * sizeof(float),
+                                          cudaMemcpyDeviceToDevice, stream));
+        }
+        attend_sparse_token(c, w, state, single_tmp, q_t, qnorm_t, iqk_t, mixed_t, pos, rope_offset, stream);
+    }
+
+    xsum32(pair_tmp.mixed, pair_tmp.sums, 2 * a, stream);
+    gemv_q_pair(w.out, pair_tmp.mixed, pair_tmp.sums, output,
+                pair_tmp.mixed + a, pair_tmp.sums + a / 32, output + w.out.N, stream);
 }
 
 void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,

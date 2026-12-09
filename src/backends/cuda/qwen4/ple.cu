@@ -226,6 +226,110 @@ void qwen4_ple(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
         residual, tmp.gated, tmp.normalized, history, w.conv_kernel, features, w.taps, w.dilation, pos);
 }
 
+void qwen4_ple_pair(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
+                    const Qwen4NgramTable& table, std::span<const int64_t> rows0,
+                    std::span<const int64_t> rows1, float* residual, float* history,
+                    float* snap_history, int streams, int hidden,
+                    int pos0, float eps, cudaStream_t stream) {
+    constexpr int threads = 256;
+    const int width = table.row_width();
+    const size_t heads = rows0.size();
+    if (pos0 < 0 || w.taps <= 0 || w.dilation <= 0 || rows1.size() != heads ||
+        heads * width != size_t(w.key.K) || w.key.K != w.value.K ||
+        w.key.N != streams * hidden || w.value.N != hidden) {
+        throw std::invalid_argument("invalid Qwen4 PLE pair dimensions or position");
+    }
+
+    if (!table.preloaded() && heads > 0) {
+        std::vector<int64_t> both;
+        both.reserve(heads * 2);
+        both.insert(both.end(), rows0.begin(), rows0.end());
+        both.insert(both.end(), rows1.begin(), rows1.end());
+        table.prefetch_rows(both);
+    }
+
+    const size_t total_rows = heads * 2;
+    bool staged = tmp.host_codes && tmp.host_meta && tmp.dev_codes && tmp.dev_meta && total_rows > 0;
+    int uniform_bits = 0, uniform_group = 0;
+    size_t codes_stride = 0, meta_stride = 0;
+    if (staged) {
+        const auto first = table.row(rows0[0]);
+        uniform_bits = first.bits;
+        uniform_group = first.group;
+        codes_stride = first.codes.size();
+        meta_stride = first.scale_min.size();
+        if (codes_stride > tmp.codes_stride || meta_stride > tmp.meta_stride) {
+            staged = false;
+        } else {
+            for (size_t i = 0; i < total_rows; ++i) {
+                const int64_t row_id = (i < heads) ? rows0[i] : rows1[i - heads];
+                const auto row = table.row(row_id);
+                if (row.bits != uniform_bits || row.group != uniform_group ||
+                    row.codes.size() != codes_stride || row.scale_min.size() != meta_stride) {
+                    staged = false;
+                    break;
+                }
+                std::memcpy(tmp.host_codes + i * codes_stride, row.codes.data(), codes_stride);
+                std::memcpy(tmp.host_meta + i * meta_stride, row.scale_min.data(), meta_stride);
+            }
+        }
+    }
+    if (staged) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(tmp.dev_codes, tmp.host_codes, total_rows * codes_stride,
+                                      cudaMemcpyHostToDevice, stream));
+        QV_CUDA_CHECK(cudaMemcpyAsync(tmp.dev_meta, tmp.host_meta, total_rows * meta_stride,
+                                      cudaMemcpyHostToDevice, stream));
+        dequant_ple_kernel<false><<<dim3((width + threads - 1) / threads, unsigned(total_rows)), threads, 0, stream>>>(
+            tmp.dev_codes, tmp.dev_meta, tmp.embedding, width, uniform_bits, uniform_group == 128 ? 7 : 6);
+    } else {
+        for (size_t i = 0; i < total_rows; ++i) {
+            const int64_t row_id = (i < heads) ? rows0[i] : rows1[i - heads];
+            const auto row = table.row(row_id);
+            QV_CUDA_CHECK(cudaMemcpyAsync(tmp.row_codes, row.codes.data(), row.codes.size(),
+                                          cudaMemcpyHostToDevice, stream));
+            QV_CUDA_CHECK(cudaMemcpyAsync(tmp.row_meta, row.scale_min.data(), row.scale_min.size(),
+                                          cudaMemcpyHostToDevice, stream));
+            const QMat matrix{tmp.row_codes, tmp.row_meta, 1, width, row.bits, row.group == 128 ? 7 : 6};
+            embed(matrix, tmp.zero, tmp.embedding + i * width, stream);
+        }
+    }
+
+    const int emb_k = w.key.K;
+    const int features = streams * hidden;
+    xsum32(tmp.embedding, tmp.sums, 2 * emb_k, stream);
+    gemv_q_pair(w.key, tmp.embedding, tmp.sums, tmp.key,
+                tmp.embedding + emb_k, tmp.sums + emb_k / 32, tmp.key + features, stream);
+    gemv_q_pair(w.value, tmp.embedding, tmp.sums, tmp.value,
+                tmp.embedding + emb_k, tmp.sums + emb_k / 32, tmp.value + hidden, stream);
+
+    const int length = (w.taps - 1) * w.dilation;
+    for (int t = 0; t < 2; ++t) {
+        float* res_t = residual + size_t(t) * features;
+        const float* key_t = tmp.key + size_t(t) * features;
+        float* kn_t = tmp.key_norm + size_t(t) * features;
+        float* q_t = tmp.query + size_t(t) * features;
+        const float* val_t = tmp.value + size_t(t) * hidden;
+        float* gated_t = tmp.gated + size_t(t) * features;
+        float* norm_t = tmp.normalized + size_t(t) * features;
+        for (int j = 0; j < streams; ++j) {
+            const int offset = j * hidden;
+            rmsnorm(key_t + offset, w.key_scale + offset, kn_t + offset, nullptr, hidden, eps, stream);
+            rmsnorm(res_t + offset, w.query_scale + offset, q_t + offset, nullptr, hidden, eps, stream);
+        }
+        gate_values<<<streams, threads, 0, stream>>>(kn_t, q_t, val_t, gated_t, hidden);
+        for (int j = 0; j < streams; ++j) {
+            const int offset = j * hidden;
+            rmsnorm(gated_t + offset, w.conv_scale + offset, norm_t + offset, nullptr, hidden, eps, stream);
+        }
+        apply_conv<<<(features + threads - 1) / threads, threads, 0, stream>>>(
+            res_t, gated_t, norm_t, history, w.conv_kernel, features, w.taps, w.dilation, pos0 + t);
+        if (t == 0 && snap_history && length > 0) {
+            QV_CUDA_CHECK(cudaMemcpyAsync(snap_history, history, size_t(length) * features * sizeof(float),
+                                          cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+}
+
 void qwen4_ple_seq(LinearPrefill& lp, const Qwen4PleWeights& w,
                    const Qwen4PleSeqScratch& tmp,
                    const Qwen4NgramTable& table, std::span<const int64_t> rows,

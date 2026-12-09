@@ -55,6 +55,12 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
                const float* input, float* output, std::span<float> host_logits,
                std::span<Qwen4ExpertRoute> routes, bool normalize_topk, cudaStream_t stream);
 
+// Paired T=2 variant: overlaps common experts and shared expert in a single weight pass.
+void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
+                    const float* input, float* output, std::span<float> host_logits_pair,
+                    std::span<Qwen4ExpertRoute> routes0, std::span<Qwen4ExpertRoute> routes1,
+                    bool normalize_topk, cudaStream_t stream);
+
 void qwen4_moe_seq(LinearPrefill& lp, const Qwen4MoeWeights& w,
                    const Qwen4MoeSeqScratch& tmp,
                    const float* input_f32, const __half* input_h, float* output,

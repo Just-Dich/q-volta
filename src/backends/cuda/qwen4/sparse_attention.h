@@ -86,4 +86,11 @@ void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, c
                                 int pos0, int T, cudaStream_t stream,
                                 bool cache_only = false, int rope_offset = 0);
 
+// Paired T=2 variant (single weight pass, snapshotting index_sum after t=0).
+void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                 const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                 const Qwen4SparseScratch& pair_tmp, const float* input, float* output,
+                                 float* snap_index_sum, int pos0, cudaStream_t stream,
+                                 int rope_offset = 0);
+
 } // namespace qv::cuda

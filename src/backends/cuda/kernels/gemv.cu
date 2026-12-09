@@ -157,16 +157,43 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
     }
 }
 
+template <int BITS, int MODE>
+static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, float* y0,
+                             const float* x1, const float* sum1, float* y1, cudaStream_t s) {
+    constexpr int R = 4;
+    const int blocks = (w.N + R - 1) / R;
+    if (w.K <= 1024) {
+        gemv_q_kernel<BITS, R, 1, MODE, 2><<<blocks, 1 * 32, 0, s>>>(w, x0, sum0, y0, nullptr, x1, sum1, y1);
+    } else if (w.K <= 2048) {
+        gemv_q_kernel<BITS, R, 2, MODE, 2><<<blocks, 2 * 32, 0, s>>>(w, x0, sum0, y0, nullptr, x1, sum1, y1);
+    } else {
+        gemv_q_kernel<BITS, R, 4, MODE, 2><<<blocks, 4 * 32, 0, s>>>(w, x0, sum0, y0, nullptr, x1, sum1, y1);
+    }
+}
+
+template <int BITS>
+static void launch_pair_bits(const QMat& w, const float* x0, const float* sum0, float* y0,
+                             const float* x1, const float* sum1, float* y1, cudaStream_t s) {
+    if (qmode(w) == 0) {
+        launch_pair_mode<BITS, 0>(w, x0, sum0, y0, x1, sum1, y1, s);
+    } else {
+        launch_pair_mode<BITS, 1>(w, x0, sum0, y0, x1, sum1, y1, s);
+    }
+}
+
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream) {
     const auto cfg = gemv_default_cfg(w);
-    if (w.bits == 4 && w.K <= 2048 && qmode(w) == 0 && cfg.rows == 4 && cfg.warps == 4) {
-        // With at most 64 chunks, the last two warps of the single-vector
-        // kernel add zero. Keep the same reduction order for the used warps.
-        constexpr int rows = 4, warps = 2;
-        gemv_q_kernel<4, rows, warps, 0, 2><<<(w.N + rows - 1) / rows, warps * 32, 0, stream>>>(
-            w, x0, sum0, y0, nullptr, x1, sum1, y1);
-        return;
+    if (cfg.rows == 4 && cfg.warps == 4 && (qmode(w) == 0 || qmode(w) == 1)) {
+        switch (w.bits) {
+            case 2: launch_pair_bits<2>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 3: launch_pair_bits<3>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 4: launch_pair_bits<4>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 5: launch_pair_bits<5>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 6: launch_pair_bits<6>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 8: launch_pair_bits<8>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            default: break;
+        }
     }
     gemv_q(w, x0, sum0, y0, nullptr, stream, cfg);
     gemv_q(w, x1, sum1, y1, nullptr, stream, cfg);

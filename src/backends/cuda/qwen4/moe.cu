@@ -72,6 +72,23 @@ __global__ void moe_logits(const float* router, const float* shared, const float
     }
 }
 
+__global__ void moe_logits_pair(const float* router, const float* shared, const float* input,
+                                float* logits, int hidden, int experts) {
+    __shared__ float reduction[32];
+    const int row = blockIdx.x;
+    const int t = blockIdx.y;
+    const float* weights = row == experts ? shared : router + size_t(row) * hidden;
+    const float* x = input + size_t(t) * hidden;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+        sum += weights[i] * x[i];
+    }
+    const float dot = block_sum(sum, reduction);
+    if (threadIdx.x == 0) {
+        logits[size_t(t) * (experts + 1) + row] = dot;
+    }
+}
+
 __global__ void scaled_add(float* output, const float* input, float scale, int width) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < width) {
@@ -177,6 +194,99 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
            expert_gemv_cfg(w.shared_down_proj));
     const float scale = 1.0f / (1.0f + std::exp(-host_logits.back()));
     scaled_add<<<blocks, threads, 0, stream>>>(output, tmp.down, scale, hidden);
+}
+
+void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
+                    const float* input, float* output, std::span<float> host_logits_pair,
+                    std::span<Qwen4ExpertRoute> routes0, std::span<Qwen4ExpertRoute> routes1,
+                    bool normalize_topk, cudaStream_t stream) {
+    if (host_logits_pair.size() < 4 || (host_logits_pair.size() & 1u) != 0) {
+        throw std::invalid_argument("Qwen4 router pair scratch size is invalid");
+    }
+    constexpr int threads = 256;
+    const int hidden = w.expert_gate_up.K;
+    const int inter = w.expert_down.K;
+    const int shared_width = w.shared_down_proj.K;
+    const int ew = std::max(inter, shared_width);
+    const int experts = int(host_logits_pair.size() / 2) - 1;
+    const int blocks = (hidden + threads - 1) / threads;
+
+    moe_logits_pair<<<dim3(experts + 1, 2), threads, 0, stream>>>(
+        w.router, w.shared_gate, input, tmp.logits, hidden, experts);
+    QV_CUDA_CHECK(cudaMemcpyAsync(host_logits_pair.data(), tmp.logits, host_logits_pair.size_bytes(),
+                                  cudaMemcpyDeviceToHost, stream));
+    QV_CUDA_CHECK(cudaStreamSynchronize(stream));
+    qwen4_select_experts(host_logits_pair.subspan(0, experts), routes0, normalize_topk);
+    qwen4_select_experts(host_logits_pair.subspan(experts + 1, experts), routes1, normalize_topk);
+
+    xsum32(input, tmp.input_sums, 2 * hidden, stream);
+    QV_CUDA_CHECK(cudaMemsetAsync(output, 0, size_t(2) * hidden * sizeof(float), stream));
+
+    const float* x0 = input;
+    const float* x1 = input + hidden;
+    const float* s0 = tmp.input_sums;
+    const float* s1 = tmp.input_sums + hidden / 32;
+    float* gu0 = tmp.gate_up;
+    float* gu1 = tmp.gate_up + 2 * ew;
+    float* act0 = tmp.activated;
+    float* act1 = tmp.activated + ew;
+    float* as0 = tmp.act_sums;
+    float* as1 = tmp.act_sums + ew / 32;
+    float* dn0 = tmp.down;
+    float* dn1 = tmp.down + hidden;
+    float* y0 = output;
+    float* y1 = output + hidden;
+
+    const auto gate_cfg = expert_gemv_cfg(w.expert_gate_up);
+    const auto down_cfg = expert_gemv_cfg(w.expert_down);
+    auto run_single = [&](int expert, float weight, const float* x, const float* xs, float* y) {
+        const QMat gate_up = expert_at(w.expert_gate_up, expert);
+        const QMat down = expert_at(w.expert_down, expert);
+        gemv_q(gate_up, x, xs, gu0, nullptr, stream, gate_cfg);
+        silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
+        gemv_q(down, act0, as0, dn0, nullptr, stream, down_cfg);
+        scaled_add<<<blocks, threads, 0, stream>>>(y, dn0, weight, hidden);
+    };
+
+    std::vector<bool> matched1(routes1.size(), false);
+    for (const auto& r0 : routes0) {
+        int match_idx = -1;
+        for (size_t j = 0; j < routes1.size(); ++j) {
+            if (!matched1[j] && routes1[j].expert == r0.expert) {
+                match_idx = int(j);
+                matched1[j] = true;
+                break;
+            }
+        }
+        if (match_idx >= 0) {
+            const float w1 = routes1[size_t(match_idx)].weight;
+            const QMat gate_up = expert_at(w.expert_gate_up, r0.expert);
+            const QMat down = expert_at(w.expert_down, r0.expert);
+            gemv_q_pair(gate_up, x0, s0, gu0, x1, s1, gu1, stream);
+            silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
+            silu_mul(gu1, gu1 + inter, act1, as1, inter, stream);
+            gemv_q_pair(down, act0, as0, dn0, act1, as1, dn1, stream);
+            scaled_add<<<blocks, threads, 0, stream>>>(y0, dn0, r0.weight, hidden);
+            scaled_add<<<blocks, threads, 0, stream>>>(y1, dn1, w1, hidden);
+        } else {
+            run_single(r0.expert, r0.weight, x0, s0, y0);
+        }
+    }
+    for (size_t j = 0; j < routes1.size(); ++j) {
+        if (!matched1[j]) {
+            run_single(routes1[j].expert, routes1[j].weight, x1, s1, y1);
+        }
+    }
+
+    gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
+    gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);
+    silu_mul(gu0, gu0 + shared_width, act0, as0, shared_width, stream);
+    silu_mul(gu1, gu1 + shared_width, act1, as1, shared_width, stream);
+    gemv_q_pair(w.shared_down_proj, act0, as0, dn0, act1, as1, dn1, stream);
+    const float sc0 = 1.0f / (1.0f + std::exp(-host_logits_pair[experts]));
+    const float sc1 = 1.0f / (1.0f + std::exp(-host_logits_pair[2 * experts + 1]));
+    scaled_add<<<blocks, threads, 0, stream>>>(y0, dn0, sc0, hidden);
+    scaled_add<<<blocks, threads, 0, stream>>>(y1, dn1, sc1, hidden);
 }
 
 void qwen4_moe_seq(LinearPrefill& lp, const Qwen4MoeWeights& w,

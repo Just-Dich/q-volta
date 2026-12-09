@@ -34,6 +34,12 @@ void qwen4_mix_residual(const Qwen4GatedResidualWeights& weights,
                         const float* input, float* mixed, float* injection,
                         int streams, int hidden, float eps, cudaStream_t stream);
 
+// Paired T=2 variant (tmp holds 2x token buffers back-to-back).
+void qwen4_mix_residual_pair(const Qwen4GatedResidualWeights& weights,
+                             const Qwen4GatedResidualScratch& scratch,
+                             const float* input, float* mixed, float* injection,
+                             int streams, int hidden, float eps, cudaStream_t stream);
+
 // Add a sublayer's output to each residual stream using its injection gate.
 void qwen4_inject_residual(float* residual, const float* output, const float* injection,
                            int streams, int hidden, cudaStream_t stream);
