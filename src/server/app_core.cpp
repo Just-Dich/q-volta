@@ -923,6 +923,7 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         eo.kv4_kmode = o.kv4_kmode;
         eo.weight_vram_mb = o.weight_vram_mb;
         eo.ngram_preload = o.ngram_preload;
+        eo.ngram_mlock = o.ngram_mlock;
         eo.mtp = o.mtp;
         eo.mtp_file = o.mtp_file;
         eo.mtp_depth = o.mtp_depth;

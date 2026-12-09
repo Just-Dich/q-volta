@@ -902,21 +902,23 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             bool ok_save = false;
             {
                 EngOp op(*this, sid);
-                ok_save = eng->save_kv_prefix(ps.kv_blob, ps.kv_tokens);
+                ok_save = eng->save_kv_prefix(ps.kv_blob.data, ps.kv_tokens);
                 if (ok_save && exact_end_ci < 0) ok_save = eng->save_checkpoint(end_blob);
             }
             if (!ok_save) return;
+            if (o.checkpoint_mlock) ps.kv_blob.lock();
             if (best_pre_ci >= 0) ps.points.push_back(ckpts_[best_pre_ci]);
             if (exact_end_ci >= 0) ps.points.push_back(ckpts_[exact_end_ci]);
-            else ps.points.push_back(PromptCheckpoint{cached_, std::move(end_blob)});
+            else ps.points.push_back(PromptCheckpoint{cached_, LockedBlob(std::move(end_blob), o.checkpoint_mlock)});
             const size_t n_pts = ps.points.size();
             const size_t ps_bytes = ps.bytes();
             const int ps_toks = ps.kv_tokens;
+            const bool ps_locked = ps.is_locked();
             if (parked_pool_.insert(std::move(ps), o.checkpoint_slots, max_ram_bytes) &&
                 o.verbosity >= 3 && !o.log_disable) {
                 std::fprintf(stderr,
-                             "[qv_server] slot %d parked L2 checkpoint: tokens=%d points=%zu (%.1f MB, %.0fms, pool=%zu/%d %.1f/%d MB)\n",
-                             sid, ps_toks, n_pts, ps_bytes / (1024.0 * 1024.0), ms(tp_park0, now()),
+                             "[qv_server] slot %d parked L2 checkpoint: tokens=%d points=%zu (%.1f MB%s, %.0fms, pool=%zu/%d %.1f/%d MB)\n",
+                             sid, ps_toks, n_pts, ps_bytes / (1024.0 * 1024.0), ps_locked ? ", mlocked" : "", ms(tp_park0, now()),
                              parked_pool_.size(), o.checkpoint_slots, parked_pool_.total_bytes() / (1024.0 * 1024.0), o.checkpoint_ram_mb);
             }
         };
@@ -946,8 +948,8 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 bool ok = false;
                 {
                     EngOp op(*this, sid);
-                    ok = eng->restore_kv_prefix(l2m.slot.kv_blob) &&
-                         eng->restore_checkpoint(l2m.slot.points[l2m.point_idx].blob);
+                    ok = eng->restore_kv_prefix(l2m.slot.kv_blob.data) &&
+                         eng->restore_checkpoint(l2m.slot.points[l2m.point_idx].blob.data);
                 }
                 if (ok) {
                     start = l2m.match_len;
@@ -971,7 +973,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 }
             } else if (best_l1_ci >= 0) {
                 bool ok = false;
-                { EngOp op(*this, sid); ok = eng->restore_checkpoint(ckpts_[best_l1_ci].blob); }
+                { EngOp op(*this, sid); ok = eng->restore_checkpoint(ckpts_[best_l1_ci].blob.data); }
                 if (ok) {
                     start = best_l1_len;
                     cached_ = ckpts_[best_l1_ci].tokens;
@@ -1046,18 +1048,21 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 PromptCheckpoint ck;
                 ck.tokens = cached_;
                 bool saved = false;
-                { EngOp op(*this, sid); saved = eng->save_checkpoint(ck.blob); }
+                { EngOp op(*this, sid); saved = eng->save_checkpoint(ck.blob.data); }
                 if (saved) {
+                    if (o.checkpoint_mlock) ck.blob.lock();
                     const size_t ck_toks = ck.tokens.size();
                     const size_t ck_bytes = ck.bytes();
+                    const bool ck_locked = ck.is_locked();
                     if (ckpts_.size() >= max_ckpts) ckpts_.back() = std::move(ck);
                     else ckpts_.push_back(std::move(ck));
                     sync_l1_stats(sq);
                     if (o.verbosity >= 3 && !o.log_disable) {
                         const auto [l1_bytes, l1_cnt] = l1_stats();
                         std::fprintf(stderr,
-                                     "[qv_server] slot %d saved L1 checkpoint: tokens=%zu (%.1f MB, L1=%.1f MB, %zu pts)\n",
-                                     sid, ck_toks, ck_bytes / (1024.0 * 1024.0), l1_bytes / (1024.0 * 1024.0), l1_cnt);
+                                     "[qv_server] slot %d saved L1 checkpoint: tokens=%zu (%.1f MB%s, L1=%.1f MB, %zu pts)\n",
+                                     sid, ck_toks, ck_bytes / (1024.0 * 1024.0), ck_locked ? ", mlocked" : "",
+                                     l1_bytes / (1024.0 * 1024.0), l1_cnt);
                     }
                 }
                 ckpt_done = true;

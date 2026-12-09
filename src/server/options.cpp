@@ -41,6 +41,8 @@ const OwnFlag kOwn[] = {
     {"--checkpoint-slots", "checkpoint-slots", 1}, {"--checkpoint-ram-mb", "checkpoint-ram-mb", 1}, {"--checkpoint-min-tokens", "checkpoint-min-tokens", 1}, {"--checkpoint-align", "checkpoint-align", 1},
     {"--weight-vram-mb", "weight-vram-mb", 1}, {"--weight-vram-mib", "weight-vram-mb", 1},
     {"--ngram-preload", "ngram-preload", 0}, {"--no-ngram-preload", "no-ngram-preload", 0},
+    {"--ngram-mlock", "ngram-mlock", 0}, {"--no-ngram-mlock", "no-ngram-mlock", 0},
+    {"--checkpoint-mlock", "checkpoint-mlock", 0}, {"--no-checkpoint-mlock", "no-checkpoint-mlock", 0},
 };
 
 bool truthy(const std::string& v) { return v == "1" || v == "on" || v == "enabled" || v == "true" || v == "yes"; }
@@ -104,6 +106,7 @@ const std::set<std::string>& handled() {
         "backend", "kv", "kv4-kmode", "mtp", "no-mtp", "mtp-grammar", "no-mtp-grammar", "mtp-depth", "mtp-max-ctx", "mtp-file", "prefill-chunk", "tokenizer", "no-embedded-defaults", "max-queue", "mock-text", "mock-loop", "mock-delay-us",
         "checkpoint-slots", "checkpoint-ram-mb", "checkpoint-min-tokens", "checkpoint-align",
         "weight-vram-mb", "ngram-preload", "no-ngram-preload",
+        "ngram-mlock", "no-ngram-mlock", "checkpoint-mlock", "no-checkpoint-mlock",
         "reasoning-preserve", "context-shift", "warmup", "flash-attn", "mlock", "mmap", "no-mmap", "perf", "escape", "verbosity", "log-colors", "log-timestamps",
         "log-prefix", "kv-unified", "cache-idle-slots", "lora", "lora-scaled", "ssl-key-file", "ssl-cert-file", "hf-repo", "model-url", "docker-repo",
         "hf-file", "hf-token", "offline", "no-mlock", "vision-file", "allow-remote-images", "image-root", "image-max-side", "image-token",
@@ -253,6 +256,10 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
         }
     } else if (c == "ngram-preload") o.ngram_preload = 1;
     else if (c == "no-ngram-preload") o.ngram_preload = 0;
+    else if (c == "ngram-mlock") o.ngram_mlock = 1;
+    else if (c == "no-ngram-mlock") o.ngram_mlock = 0;
+    else if (c == "checkpoint-mlock") o.checkpoint_mlock = true;
+    else if (c == "no-checkpoint-mlock") o.checkpoint_mlock = false;
     else if (c == "lora" || c == "lora-scaled") fail("LoRA adapters are not applied at runtime by qv_server: merge the adapter at conversion time (tools/convert.py --lora DIR); refusing to start with " + flag);
     else if (c == "ssl-key-file" || c == "ssl-cert-file") fail("the server is built without SSL support (" + flag + ")");
     else if (c == "hf-repo" || c == "model-url" || c == "docker-repo") fail(flag + ": downloading models is not supported; pass a local Q-Volta model with -m");

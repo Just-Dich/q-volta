@@ -27,6 +27,7 @@ struct Options {
     int kv_mode = 0, kv4_kmode = 0;
     int64_t weight_vram_mb = -1;  // --weight-vram-mb N: max VRAM MiB for Qwen4 weights (-1 = auto / env)
     int ngram_preload = -1;       // --ngram-preload / --no-ngram-preload (-1 = unset / env)
+    int ngram_mlock = -1;         // --ngram-mlock / --no-ngram-mlock (-1 = default ON / env)
     bool mtp = false;
     int mtp_depth = 1;
     int mtp_max_ctx = 65536;           // plain decode instead of MTP once the context exceeds this many tokens (0 = never switch); not applied under --mtp-grammar tool turns
@@ -61,6 +62,7 @@ struct Options {
     int checkpoint_ram_mb = 8192;      // --checkpoint-ram-mb MB: max total RAM for L2 checkpoint pool (0 disables L2 pool)
     int checkpoint_align = -1;         // --checkpoint-align N: prefix checkpoints are cut on multiples of N tokens and prompt chunks follow that grid (-1: the prefill chunk, 0: off)
     int checkpoint_min_tokens = 4096;  // --checkpoint-min-tokens N: min context tokens to activate L1/L2 checkpoints
+    bool checkpoint_mlock = true;      // --checkpoint-mlock / --no-checkpoint-mlock: lock saved L1/L2 checkpoint RAM pages (default ON)
     bool metrics = false, slots = true, props = false, embedding = false;
     std::string slot_save_path;
     std::string chat_template, chat_template_file, chat_template_kwargs;

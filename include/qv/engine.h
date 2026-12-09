@@ -25,6 +25,7 @@ struct EngineOptions {
     int kv4_kmode = 0;         // int4 K quantization: 0 = per-channel (KIVI), 1 = per-token groups of 64 channels
     int64_t weight_vram_mb = -1;  // Qwen4 CUDA: max VRAM MiB for weights (-1 = unset / env QV_QWEN4_WEIGHT_VRAM_MIB)
     int ngram_preload = -1;       // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_PRELOAD, 0 = off, 1 = sequential page-cache warmup (no MADV_RANDOM/MADV_WILLNEED)
+    int ngram_mlock = -1;         // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_MLOCK (default ON when ngram_preload is on), 0 = off, 1 = on
     // CUDA backend, eval only: if set, prefill() computes the logits of EVERY row and calls this with (position, vocab logits)
     std::function<void(int, const float*)> row_logits;
     bool dump_hidden = false;  // record residual stream after embed + each layer (debug / golden tests)

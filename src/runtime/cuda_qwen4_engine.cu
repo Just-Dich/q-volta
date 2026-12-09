@@ -208,7 +208,8 @@ public:
         if (!q.ple_layers.empty()) {
             auto path = std::filesystem::path(model.bin_path);
             path.replace_extension();
-            ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv", ngram_preload_enabled());
+            ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv",
+                                                        ngram_preload_enabled(), ngram_mlock_enabled());
             rows_.resize(ngrams_->make_index().head_count());
             if (rows_.size() * ngrams_->row_width() != size_t(q.ple_width)) {
                 throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
@@ -743,6 +744,15 @@ private:
         if (opt_.ngram_preload >= 0) return opt_.ngram_preload != 0;
         const char* setting = std::getenv("QV_QWEN4_NGRAM_PRELOAD");
         if (!setting || !*setting) return false;
+        std::string v(setting);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return !(v == "0" || v == "false" || v == "off" || v == "no" || v == "disabled");
+    }
+
+    bool ngram_mlock_enabled() const {
+        if (opt_.ngram_mlock >= 0) return opt_.ngram_mlock != 0;
+        const char* setting = std::getenv("QV_QWEN4_NGRAM_MLOCK");
+        if (!setting || !*setting) return true;
         std::string v(setting);
         for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
         return !(v == "0" || v == "false" || v == "off" || v == "no" || v == "disabled");

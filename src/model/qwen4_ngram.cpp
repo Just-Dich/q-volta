@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <stdexcept>
@@ -17,6 +18,34 @@
 #endif
 
 namespace qv {
+
+namespace {
+#if defined(__linux__)
+bool read_mem_available_bytes(size_t& out) {
+    std::ifstream f("/proc/meminfo");
+    if (!f) return false;
+    std::string line;
+    while (std::getline(f, line)) {
+        if (line.compare(0, 13, "MemAvailable:") == 0) {
+            const char* p = line.c_str() + 13;
+            while (*p == ' ' || *p == '\t') ++p;
+            unsigned long long kb = 0;
+            bool any = false;
+            while (*p >= '0' && *p <= '9') {
+                kb = kb * 10 + static_cast<unsigned long long>(*p - '0');
+                any = true;
+                ++p;
+            }
+            if (any) {
+                out = static_cast<size_t>(kb) * 1024ull;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+#endif
+}  // namespace
 
 Qwen4NgramIndex::Qwen4NgramIndex(int32_t eos, std::span<const int64_t> multipliers,
                                std::span<const Qwen4NgramHead> heads)
@@ -78,7 +107,7 @@ void Qwen4NgramIndex::append(int32_t token, std::span<int64_t> rows) {
     }
 }
 
-Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
+Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload, bool mlock)
     : file_(ModelFile::open(path)), preloaded_(preload) {
     if (file_.cfg.arch != "qwen4_ngram") {
         throw std::runtime_error("expected a Qwen4 n-gram sidecar");
@@ -165,8 +194,46 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
     file_.blobs.insert_or_assign(mapping, BlobInfo{0, file_.bin_size});
     bytes_ = file_.blob(mapping);
     if (preload) {
+#if !defined(_WIN32)
+        if (mlock && !bytes_.empty()) {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps > 0) {
+                const uintptr_t page = static_cast<uintptr_t>(ps);
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(bytes_.data()) & ~(page - 1);
+                const uintptr_t hi = (reinterpret_cast<uintptr_t>(bytes_.data() + bytes_.size()) + page - 1) & ~(page - 1);
+                if (hi > lo) {
+                    const size_t lock_len = size_t(hi - lo);
+                    bool allow_lock = true;
+#if defined(__linux__)
+                    size_t avail = 0;
+                    constexpr size_t kMinHeadroom = 1024ull << 20;
+                    if (read_mem_available_bytes(avail) && avail < lock_len + kMinHeadroom) {
+                        std::fprintf(stderr,
+                                     "warning: skipping Qwen4 n-gram mlock: need %.1f MiB + 1024 MiB headroom, MemAvailable=%.1f MiB (continuing with page cache)\n",
+                                     double(lock_len) / (1024.0 * 1024.0), double(avail) / (1024.0 * 1024.0));
+                        allow_lock = false;
+                    }
+#endif
+                    if (allow_lock) {
+                        if (::mlock(reinterpret_cast<void*>(lo), lock_len) == 0) {
+                            mlocked_ = true;
+                            mlock_addr_ = reinterpret_cast<void*>(lo);
+                            mlock_len_ = lock_len;
+                        } else {
+                            std::fprintf(stderr,
+                                         "warning: mlock failed for Qwen4 n-gram (%.1f MiB, errno=%d %s); raise RLIMIT_MEMLOCK (ulimits.memlock=-1 in Docker) or pass --no-ngram-mlock\n",
+                                         double(lock_len) / (1024.0 * 1024.0), errno, std::strerror(errno));
+                        }
+                    }
+                }
+            }
+        }
+#else
+        (void)mlock;
+#endif
         const double mib = double(preload_total_read) / (1024.0 * 1024.0);
         const double rate = preload_sec > 0.0 ? mib / preload_sec : 0.0;
+        const char* lock_tag = mlocked_ ? ", mlocked" : "";
 #if defined(__linux__)
         bool have_mincore = false;
         size_t resident_bytes = 0;
@@ -194,13 +261,13 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
             const double res_mib = double(resident_bytes) / (1024.0 * 1024.0);
             const double tot_mib = double(bytes_.size()) / (1024.0 * 1024.0);
             const double pct = bytes_.size() ? 100.0 * double(resident_bytes) / double(bytes_.size()) : 100.0;
-            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s), resident: %.1f/%.1f MiB (%.1f%%)\n",
-                         mib, preload_sec, rate, res_mib, tot_mib, pct);
+            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s), resident: %.1f/%.1f MiB (%.1f%%)%s\n",
+                         mib, preload_sec, rate, res_mib, tot_mib, pct, lock_tag);
         } else {
-            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, preload_sec, rate);
+            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)%s\n", mib, preload_sec, rate, lock_tag);
         }
 #else
-        std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, preload_sec, rate);
+        std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)%s\n", mib, preload_sec, rate, lock_tag);
 #endif
     }
 #if !defined(_WIN32)
@@ -214,6 +281,14 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
                 (void)::madvise(reinterpret_cast<void*>(lo), size_t(hi - lo), MADV_RANDOM);
             }
         }
+    }
+#endif
+}
+
+Qwen4NgramTable::~Qwen4NgramTable() {
+#if !defined(_WIN32)
+    if (mlock_addr_ && mlock_len_) {
+        (void)::munlock(mlock_addr_, mlock_len_);
     }
 #endif
 }

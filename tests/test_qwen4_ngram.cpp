@@ -54,20 +54,25 @@ bool test_table_preload_and_prefetch() {
     bool ok = true;
     try {
         qv::Qwen4NgramTable t_lazy(tmp.string(), false);
-        qv::Qwen4NgramTable t_preload(tmp.string(), true);
-        if (t_lazy.preloaded() || !t_preload.preloaded()) {
-            std::cerr << "preloaded() flag mismatch\n";
+        qv::Qwen4NgramTable t_preload_nomlock(tmp.string(), true, false);
+        qv::Qwen4NgramTable t_preload(tmp.string(), true, true);
+        if (t_lazy.preloaded() || !t_preload_nomlock.preloaded() || !t_preload.preloaded() ||
+            t_lazy.mlocked() || t_preload_nomlock.mlocked()) {
+            std::cerr << "preloaded()/mlocked() flag mismatch\n";
             ok = false;
         }
         const std::array<int64_t, 4> rows{3, 0, 2, 1};
         t_lazy.prefetch_rows(rows);
+        t_preload_nomlock.prefetch_rows(rows);
         t_preload.prefetch_rows(rows);
 
         for (int64_t r = 0; r < 4; ++r) {
             const auto a = t_lazy.row(r);
             const auto b = t_preload.row(r);
+            const auto c = t_preload_nomlock.row(r);
             if (a.codes.size() != 32 || a.scale_min.size() != 4 ||
                 a.codes != b.codes || a.scale_min != b.scale_min ||
+                a.codes != c.codes || a.scale_min != c.scale_min ||
                 std::memcmp(a.codes.data(), data.data() + size_t(r) * 32, 32) != 0 ||
                 std::memcmp(a.scale_min.data(), data.data() + 128 + size_t(r) * 4, 4) != 0) {
                 std::cerr << "ngram table row mismatch at " << r << '\n';
