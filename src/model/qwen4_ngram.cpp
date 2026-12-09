@@ -120,9 +120,10 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
         }
         chunks_.push_back({tensor.off_q, tensor.off_sm, codes_stride, metadata_stride, tensor.bits, tensor.group});
     }
+    size_t preload_total_read = 0;
+    double preload_sec = 0.0;
     if (preload) {
         const auto t0 = std::chrono::steady_clock::now();
-        size_t total_read = 0;
         std::vector<char> buf(4u << 20);
 #if !defined(_WIN32)
         const int fd = ::open(file_.bin_path.c_str(), O_RDONLY);
@@ -135,7 +136,7 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
         for (;;) {
             const ssize_t n = ::read(fd, buf.data(), buf.size());
             if (n > 0) {
-                total_read += size_t(n);
+                preload_total_read += size_t(n);
             } else if (n == 0) {
                 break;
             } else if (errno != EINTR) {
@@ -150,22 +151,58 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
             throw std::runtime_error("cannot open Qwen4 n-gram sidecar for preload: " + file_.bin_path);
         }
         while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) || in.gcount() > 0) {
-            total_read += static_cast<size_t>(in.gcount());
+            preload_total_read += static_cast<size_t>(in.gcount());
         }
         if (in.bad()) {
             throw std::runtime_error("failed while preloading Qwen4 n-gram sidecar: " + file_.bin_path);
         }
 #endif
-        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        const double mib = double(total_read) / (1024.0 * 1024.0);
-        const double rate = sec > 0.0 ? mib / sec : 0.0;
-        std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, sec, rate);
+        preload_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
     // Reuse ModelFile's read-only mapping and lifetime management.
     constexpr auto mapping = "qwen4_ngram_file";
     file_.blobs.insert_or_assign(mapping, BlobInfo{0, file_.bin_size});
     bytes_ = file_.blob(mapping);
+    if (preload) {
+        const double mib = double(preload_total_read) / (1024.0 * 1024.0);
+        const double rate = preload_sec > 0.0 ? mib / preload_sec : 0.0;
+#if defined(__linux__)
+        bool have_mincore = false;
+        size_t resident_bytes = 0;
+        if (!bytes_.empty()) {
+            const long ps = ::sysconf(_SC_PAGESIZE);
+            if (ps > 0) {
+                const uintptr_t page = static_cast<uintptr_t>(ps);
+                const uintptr_t lo = reinterpret_cast<uintptr_t>(bytes_.data()) & ~(page - 1);
+                const uintptr_t hi = (reinterpret_cast<uintptr_t>(bytes_.data() + bytes_.size()) + page - 1) & ~(page - 1);
+                if (hi > lo) {
+                    const size_t n_pages = size_t(hi - lo) / size_t(page);
+                    std::vector<unsigned char> vec(n_pages, 0);
+                    if (::mincore(reinterpret_cast<void*>(lo), size_t(hi - lo), vec.data()) == 0) {
+                        size_t res_pages = 0;
+                        for (unsigned char b : vec) res_pages += (b & 1u);
+                        resident_bytes = std::min(bytes_.size(), res_pages * size_t(page));
+                        have_mincore = true;
+                    }
+                }
+            }
+        } else {
+            have_mincore = true;
+        }
+        if (have_mincore) {
+            const double res_mib = double(resident_bytes) / (1024.0 * 1024.0);
+            const double tot_mib = double(bytes_.size()) / (1024.0 * 1024.0);
+            const double pct = bytes_.size() ? 100.0 * double(resident_bytes) / double(bytes_.size()) : 100.0;
+            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s), resident: %.1f/%.1f MiB (%.1f%%)\n",
+                         mib, preload_sec, rate, res_mib, tot_mib, pct);
+        } else {
+            std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, preload_sec, rate);
+        }
+#else
+        std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, preload_sec, rate);
+#endif
+    }
 #if !defined(_WIN32)
     if (!preload && !bytes_.empty()) {
         const long ps = ::sysconf(_SC_PAGESIZE);

@@ -22,6 +22,11 @@
 #include <string_view>
 #include <utility>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace qv {
 namespace {
 
@@ -195,6 +200,11 @@ public:
             throw std::runtime_error("unsupported Qwen4 model dimensions");
         }
 
+        sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
+                   q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
+        upload_weights(model, weight_vram_limit());
+        bind(model);
+        if (options.mtp) bind_mtp(model);
         if (!q.ple_layers.empty()) {
             auto path = std::filesystem::path(model.bin_path);
             path.replace_extension();
@@ -204,12 +214,6 @@ public:
                 throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
             }
         }
-
-        sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
-                   q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
-        upload_weights(model, weight_vram_limit());
-        bind(model);
-        if (options.mtp) bind_mtp(model);
         allocate_workspaces();
 
         if (opt_.max_ctx >= 32768) {
@@ -767,6 +771,32 @@ private:
     void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max()) {
         std::ifstream input(model.bin_path, std::ios::binary);
         if (!input) throw std::runtime_error("cannot open Qwen4 weights: " + model.bin_path);
+#if !defined(_WIN32)
+        struct AdvFd {
+            int fd = -1;
+            explicit AdvFd(const std::string& p) : fd(::open(p.c_str(), O_RDONLY)) {
+#ifdef POSIX_FADV_SEQUENTIAL
+                if (fd >= 0) (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+            }
+            void drop(size_t off, size_t len) const {
+#ifdef POSIX_FADV_DONTNEED
+                if (fd >= 0) {
+                    (void)::posix_fadvise(fd, static_cast<off_t>(off), static_cast<off_t>(len), POSIX_FADV_DONTNEED);
+                }
+#else
+                (void)off;
+                (void)len;
+#endif
+            }
+            ~AdvFd() {
+                if (fd >= 0) {
+                    drop(0, 0);
+                    ::close(fd);
+                }
+            }
+        } adv(model.bin_path);
+#endif
         size_t host_end = 0;
         for (const auto& [name, t] : model.tensors) {
             if (name.find(".experts.") == std::string::npos) continue;
@@ -802,24 +832,41 @@ private:
         uint8_t* host = nullptr;
         if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_bytes, &host);
         std::vector<char> chunk(std::min<size_t>(device_bytes, 32u << 20));
+        size_t file_off = 0;
         auto upload = [&](size_t bytes, uint8_t* destination) {
             while (bytes) {
                 const size_t count = std::min(chunk.size(), bytes);
                 if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
                 check(cudaMemcpyAsync(destination, chunk.data(), count, cudaMemcpyHostToDevice, stream_.value));
                 sync();
+#if !defined(_WIN32)
+                adv.drop(file_off, count);
+#endif
+                file_off += count;
                 destination += count;
                 bytes -= count;
             }
         };
         upload(host_begin, file_.device);
         if (host_bytes) {
-            if (!input.read(reinterpret_cast<char*>(host), host_bytes))
-                throw std::runtime_error("short read on Qwen4 host weights");
+            size_t rem = host_bytes;
+            uint8_t* dst = host;
+            while (rem) {
+                const size_t count = std::min<size_t>(32u << 20, rem);
+                if (!input.read(reinterpret_cast<char*>(dst), count))
+                    throw std::runtime_error("short read on Qwen4 host weights");
+#if !defined(_WIN32)
+                adv.drop(file_off, count);
+#endif
+                file_off += count;
+                dst += count;
+                rem -= count;
+            }
             std::fprintf(stderr, "Qwen4 weights: %zu MiB VRAM, %zu MiB mapped RAM\n",
                          device_bytes >> 20, host_bytes >> 20);
         }
         if (host_end < model.bin_size) upload(model.bin_size - host_end, file_.device + host_begin);
+        input.close();
     }
 
     QMat quant(const ModelFile& model, const std::string& name, int n, int k, int experts = 0) {
