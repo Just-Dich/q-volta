@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -226,11 +227,22 @@ public:
             throw std::runtime_error("quantized Qwen4 KV cache requires head_dim divisible by 32");
         }
 
+        const char* prof_env = std::getenv("QV_QWEN4_PROFILE");
+        prof_enabled_ = prof_env && *prof_env && !(prof_env[0] == '0' && prof_env[1] == '\0');
+
         sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
                    q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
-        upload_weights(model, weight_vram_limit());
+        const size_t total_weight_limit = weight_vram_limit();
+        upload_weights(model, total_weight_limit, "Qwen4 weights", total_weight_limit != std::numeric_limits<size_t>::max());
+        const size_t main_dev_bytes = file_.device_bytes;
         bind(model);
-        if (options.mtp) bind_mtp(model);
+        if (options.mtp) {
+            size_t mtp_limit = std::numeric_limits<size_t>::max();
+            if (total_weight_limit != std::numeric_limits<size_t>::max()) {
+                mtp_limit = total_weight_limit > main_dev_bytes ? (total_weight_limit - main_dev_bytes) : 0;
+            }
+            bind_mtp(model, mtp_limit);
+        }
         if (!q.ple_layers.empty()) {
             auto path = std::filesystem::path(model.bin_path);
             path.replace_extension();
@@ -287,11 +299,33 @@ public:
             std::fprintf(stderr, "Qwen4 KV cache: %s (%s, %.1f MiB for %d ctx x %d seq)\n",
                          fmt_name, opt_.max_ctx >= 32768 ? "host RAM" : "VRAM",
                          double(total_bytes) / (1024.0 * 1024.0), opt_.max_ctx, opt_.n_seq);
+            size_t free_vram = 0, total_vram = 0;
+            check(cudaMemGetInfo(&free_vram, &total_vram));
+            std::fprintf(stderr, "Qwen4 VRAM: %.1f MiB free / %.1f MiB total (index_keys=%s)\n",
+                         double(free_vram) / (1024.0 * 1024.0), double(total_vram) / (1024.0 * 1024.0),
+                         (opt_.max_ctx < 32768 || keep_index_on_device_) ? "VRAM" : "host RAM");
+        }
+        if (prof_enabled_) {
+            const size_t need_events = layers_.size() * 7 + 16;
+            prof_events_.resize(need_events, nullptr);
+            for (auto& ev : prof_events_) check(cudaEventCreate(&ev));
         }
     }
 
     ~CudaQwen4Engine() override {
+        flush_profile(true);
         cudaStreamSynchronize(stream_.value);
+        if (moe_dma_.copy_stream) {
+            cudaStreamSynchronize(moe_dma_.copy_stream);
+            for (int s = 0; s < 2; ++s) {
+                if (moe_dma_.copy_done[s]) cudaEventDestroy(moe_dma_.copy_done[s]);
+                if (moe_dma_.compute_done[s]) cudaEventDestroy(moe_dma_.compute_done[s]);
+            }
+            cudaStreamDestroy(moe_dma_.copy_stream);
+        }
+        for (auto ev : prof_events_) {
+            if (ev) cudaEventDestroy(ev);
+        }
         lp_.destroy();
     }
 
@@ -399,13 +433,17 @@ public:
                 continue;
             }
 
+            using Clock = std::chrono::steady_clock;
+            auto tp0 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             mtp_step(seq, cur, seq.last_hidden, p - 1, true);
             cuda::argmax(mtp_logits_, V, v_arg_, stream);
             int draft = 0;
             check(cudaMemcpyAsync(&draft, v_arg_, sizeof(int), cudaMemcpyDeviceToHost, stream));
             sync();
+            auto tp1 = prof_enabled_ ? Clock::now() : Clock::time_point{};
 
             verify_pair(cur, draft, p);
+            auto tp2 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             cuda::argmax(v_logits_, V, v_arg_, stream);
             cuda::argmax(v_logits_ + V, V, v_arg_ + 1, stream);
             int winners[2] = {};
@@ -420,6 +458,7 @@ public:
                 tok0 = masked_argmax_from_gpu(v_logits_, tc);
                 (void)tc->try_accept(tok0);
             }
+            Clock::time_point tp3, tp4;
             if (tok0 == draft) {
                 ++mtp_stats_.accepted;
                 out.push_back(draft);
@@ -428,6 +467,10 @@ public:
                     rollback_to_t0(seq, p);
                     check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                     check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                    if (prof_enabled_) {
+                        tp3 = Clock::now();
+                        record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp3);
+                    }
                     break;
                 }
                 int bonus = winners[1];
@@ -439,9 +482,13 @@ public:
                 ++produced;
                 check(cudaMemcpyAsync(seq.logits, v_logits_ + V, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 check(cudaMemcpyAsync(seq.last_hidden, v_residual_ + f, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                tp3 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 mtp_step(seq, draft, v_residual_, p, false);
+                if (prof_enabled_) sync();
+                tp4 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 cur = bonus;
                 p += 2;
+                if (prof_enabled_) record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp4);
                 if (tc && (tc->is_eog(bonus) || tc->is_dead())) break;
             } else {
                 out.push_back(tok0);
@@ -449,8 +496,11 @@ public:
                 rollback_to_t0(seq, p);
                 check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                if (prof_enabled_) sync();
+                tp3 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 cur = tok0;
                 p += 1;
+                if (prof_enabled_) record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp3);
                 if (tc && (tc->is_eog(tok0) || tc->is_dead())) break;
             }
         }
@@ -532,6 +582,8 @@ public:
                 continue;
             }
 
+            using Clock = std::chrono::steady_clock;
+            auto tp0 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             mtp_step(seq, cur, seq.last_hidden, p - 1, true);
             sample_draft_gpu(mtp_logits_, V, gp, rng(), d_scand_id_, d_scand_val_, d_smeta_,
                              d_dq_id_, d_dq_prob_, d_dq_cnt_, d_draft_, stream);
@@ -540,6 +592,7 @@ public:
             check(cudaMemcpyAsync(h_dq_id_, d_dq_id_, size_t(DRAFT_MAX_CAND) * sizeof(int), cudaMemcpyDeviceToHost, stream));
             check(cudaMemcpyAsync(h_dq_prob_, d_dq_prob_, size_t(DRAFT_MAX_CAND) * sizeof(float), cudaMemcpyDeviceToHost, stream));
             sync();
+            auto tp1 = prof_enabled_ ? Clock::now() : Clock::time_point{};
 
             const int draft = h_draft_[0];
             const int qc = std::clamp(h_dq_cnt_[0], 0, DRAFT_MAX_CAND);
@@ -551,12 +604,14 @@ public:
                       [](const auto& a, const auto& b) { return a.first < b.first; });
 
             verify_pair(cur, draft, p);
+            auto tp2 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             if (margin >= 0.0f) extract_gpu_rows(v_logits_, 2, margin);
             else sync();
 
             ++mtp_stats_.cycles;
             ++mtp_stats_.drafted;
 
+            Clock::time_point tp3, tp4;
             build_dist_for_row(v_logits_, 0, margin, sp, tc, p0);
             if (spec_accept(p0, q_dist, draft, rng)) {
                 ++mtp_stats_.accepted;
@@ -568,6 +623,10 @@ public:
                         rollback_to_t0(seq, p);
                         check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                         check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                        if (prof_enabled_) {
+                            tp3 = Clock::now();
+                            record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp3);
+                        }
                         break;
                     }
                 }
@@ -578,9 +637,13 @@ public:
                 ++produced;
                 check(cudaMemcpyAsync(seq.logits, v_logits_ + V, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 check(cudaMemcpyAsync(seq.last_hidden, v_residual_ + f, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                tp3 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 mtp_step(seq, draft, v_residual_, p, false);
+                if (prof_enabled_) sync();
+                tp4 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 cur = bonus;
                 p += 2;
+                if (prof_enabled_) record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp4);
                 if (tc && (tc->is_eog(bonus) || tc->is_dead())) break;
             } else {
                 const int tok0 = sample_residual(p0, q_dist, rng);
@@ -590,8 +653,11 @@ public:
                 rollback_to_t0(seq, p);
                 check(cudaMemcpyAsync(seq.logits, v_logits_, size_t(V) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
                 check(cudaMemcpyAsync(seq.last_hidden, v_residual_, size_t(f) * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+                if (prof_enabled_) sync();
+                tp3 = prof_enabled_ ? Clock::now() : Clock::time_point{};
                 cur = tok0;
                 p += 1;
+                if (prof_enabled_) record_mtp_cycle_wall(tp0, tp1, tp2, tp3, tp3);
                 if (tc && (tc->is_eog(tok0) || tc->is_dead())) break;
             }
         }
@@ -870,7 +936,17 @@ private:
     struct WeightFile {
         uint8_t* device = nullptr;
         uint8_t* mapped = nullptr;
+        uint8_t* host = nullptr;
         size_t host_begin = 0, host_end = 0;
+        size_t device_bytes = 0, host_bytes = 0;
+
+        bool is_host(size_t offset) const {
+            return offset >= host_begin && offset < host_end;
+        }
+
+        const uint8_t* host_at(size_t offset) const {
+            return (host && is_host(offset)) ? (host + (offset - host_begin)) : nullptr;
+        }
 
         uint8_t* at(size_t offset) const {
             if (offset < host_begin) return device + offset;
@@ -910,6 +986,22 @@ private:
     std::vector<int64_t> rows0_, rows1_;
     std::vector<int32_t> snap_ngram_;
     int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0;
+    Qwen4MoeDma moe_dma_{};
+
+    struct LayerProfIdx {
+        size_t start = 0, ple = 0, amix = 0, attn = 0, mmix = 0, moe = 0, inj = 0;
+        bool sparse = false, offloaded = false;
+    };
+    struct ProfStats {
+        int count = 0;
+        double wall_ms = 0, verify_wall_ms = 0, propose_ms = 0, sample_ms = 0, commit_ms = 0;
+        double embed_ms = 0, ple_ms = 0, mix_ms = 0, lin_ms = 0, sparse_ms = 0;
+        double moe_vram_ms = 0, moe_off_ms = 0, lm_head_ms = 0;
+    };
+    bool prof_enabled_ = false;
+    std::vector<cudaEvent_t> prof_events_;
+    std::vector<LayerProfIdx> prof_layers_;
+    ProfStats prof_plain_{}, prof_mtp_{};
 
     // 2-token MTP verify & speculative sampling state (allocated only when opt_.mtp)
     static constexpr int SPEC_MAX_CAND = 4096;
@@ -1077,7 +1169,8 @@ private:
         return mib << 20;
     }
 
-    void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max()) {
+    void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max(),
+                        const char* label = "Qwen4 weights", bool always_log = false) {
         std::ifstream input(model.bin_path, std::ios::binary);
         if (!input) throw std::runtime_error("cannot open Qwen4 weights: " + model.bin_path);
 #if !defined(_WIN32)
@@ -1106,15 +1199,22 @@ private:
             }
         } adv(model.bin_path);
 #endif
+        size_t exp_begin = std::numeric_limits<size_t>::max();
         size_t host_end = 0;
         for (const auto& [name, t] : model.tensors) {
             if (name.find(".experts.") == std::string::npos) continue;
-            host_end = std::max<size_t>(host_end, std::max(t.off_q + t.nbytes_q, t.off_sm + t.nbytes_sm));
+            for (auto [off, sz] : {std::pair{t.off_q, t.nbytes_q}, std::pair{t.off_sm, t.nbytes_sm}}) {
+                if (sz) {
+                    exp_begin = std::min<size_t>(exp_begin, off);
+                    host_end = std::max<size_t>(host_end, off + sz);
+                }
+            }
         }
         // Keep the dense tail resident if the expert region alone can cover
         // the offload. Some files interleave small dense tensors with experts.
         const size_t needed = model.bin_size - std::min<size_t>(model.bin_size, limit);
         if (!needed || host_end < needed) host_end = model.bin_size;
+        (void)exp_begin;
         size_t host_begin = host_end - needed;
         auto move_to_boundary = [&](size_t& boundary, bool right) {
             size_t previous;
@@ -1137,9 +1237,12 @@ private:
         file_ = {};
         file_.host_begin = host_begin;
         file_.host_end = host_end;
+        file_.device_bytes = device_bytes;
+        file_.host_bytes = host_bytes;
         file_.device = weights_.alloc<uint8_t>(device_bytes);
         uint8_t* host = nullptr;
         if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_bytes, &host);
+        file_.host = host;
         std::vector<char> chunk(std::min<size_t>(device_bytes, 32u << 20));
         size_t file_off = 0;
         auto upload = [&](size_t bytes, uint8_t* destination) {
@@ -1171,8 +1274,10 @@ private:
                 dst += count;
                 rem -= count;
             }
-            std::fprintf(stderr, "Qwen4 weights: %zu MiB VRAM, %zu MiB mapped RAM\n",
-                         device_bytes >> 20, host_bytes >> 20);
+        }
+        if (host_bytes || always_log) {
+            std::fprintf(stderr, "%s: %zu MiB VRAM, %zu MiB mapped RAM\n",
+                         label, device_bytes >> 20, host_bytes >> 20);
         }
         if (host_end < model.bin_size) upload(model.bin_size - host_end, file_.device + host_begin);
         input.close();
@@ -1233,13 +1338,19 @@ private:
         layer.attn_mix = mixer(model, base + "attn_hyper_connection.", true);
         layer.mlp_mix = mixer(model, base + "mlp_hyper_connection.", true);
         const auto m = base + "mlp.";
+        const auto& t_gu = model.at(m + "experts.gate_up_proj");
+        const auto& t_dn = model.at(m + "experts.down_proj");
         layer.mlp = {dense(model, m + "gate.weight", size_t(q.experts) * h),
                      dense(model, m + "shared_expert_gate.weight", h),
                      quant(model, m + "experts.gate_up_proj", 2 * c.inter, h, q.experts),
                      quant(model, m + "experts.down_proj", h, c.inter, q.experts),
                      quant(model, m + "shared_expert.gate_proj.weight", q.shared_width, h),
                      quant(model, m + "shared_expert.up_proj.weight", q.shared_width, h),
-                     quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width)};
+                     quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width),
+                     reinterpret_cast<const uint32_t*>(file_.host_at(t_gu.off_q)),
+                     reinterpret_cast<const __half2*>(file_.host_at(t_gu.off_sm)),
+                     reinterpret_cast<const uint32_t*>(file_.host_at(t_dn.off_q)),
+                     reinterpret_cast<const __half2*>(file_.host_at(t_dn.off_sm))};
     }
 
     Qwen4SparseWeights bind_sparse(const ModelFile& model, const std::string& base) {
@@ -1302,7 +1413,7 @@ private:
         }
     }
 
-    void bind_mtp(const ModelFile& main) {
+    void bind_mtp(const ModelFile& main, size_t mtp_limit) {
         auto path = std::filesystem::path(main.bin_path);
         path.replace_extension();
         auto sidecar = ModelFile::open(opt_.mtp_file.empty() ? path.string() + "-mtp.qv" : opt_.mtp_file);
@@ -1312,7 +1423,7 @@ private:
             throw std::runtime_error("incompatible Qwen4 MTP sidecar");
         }
         const auto main_weights = file_;
-        upload_weights(sidecar);
+        upload_weights(sidecar, mtp_limit, "Qwen4 MTP weights", mtp_limit != std::numeric_limits<size_t>::max());
         mtp_layer_.sparse = true;
         bind_branches(sidecar, "mtp.layers.0.", mtp_layer_);
         mtp_layer_.qsa = bind_sparse(sidecar, "mtp.layers.0.");
@@ -1452,6 +1563,44 @@ private:
             (void)host_cache_.alloc<float>(DRAFT_MAX_CAND, &h_dq_prob_);
             (void)host_cache_.alloc<int>(1, &h_dq_cnt_);
             (void)host_cache_.alloc<int>(1, &h_draft_);
+        }
+
+        size_t max_gu_q = 0, max_gu_sm = 0, max_dn_q = 0, max_dn_sm = 0;
+        auto consider_moe = [&](const Qwen4MoeWeights& w) {
+            if (w.host_gate_up_q) {
+                max_gu_q = std::max(max_gu_q, size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits * sizeof(uint32_t));
+            }
+            if (w.host_gate_up_sm) {
+                max_gu_sm = std::max(max_gu_sm, size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * sizeof(__half2));
+            }
+            if (w.host_down_q) {
+                max_dn_q = std::max(max_dn_q, size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits * sizeof(uint32_t));
+            }
+            if (w.host_down_sm) {
+                max_dn_sm = std::max(max_dn_sm, size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * sizeof(__half2));
+            }
+        };
+        for (const auto& l : layers_) consider_moe(l.mlp);
+        if (opt_.mtp) consider_moe(mtp_layer_.mlp);
+        if (max_gu_q || max_gu_sm || max_dn_q || max_dn_sm) {
+            check(cudaStreamCreateWithFlags(&moe_dma_.copy_stream, cudaStreamNonBlocking));
+            for (int s = 0; s < 2; ++s) {
+                check(cudaEventCreateWithFlags(&moe_dma_.copy_done[s], cudaEventDisableTiming));
+                check(cudaEventCreateWithFlags(&moe_dma_.compute_done[s], cudaEventDisableTiming));
+                moe_dma_.gate_up_q[s] = state_.alloc<uint32_t>(max_gu_q / sizeof(uint32_t));
+                moe_dma_.gate_up_sm[s] = state_.alloc<__half2>(max_gu_sm / sizeof(__half2));
+                moe_dma_.down_q[s] = state_.alloc<uint32_t>(max_dn_q / sizeof(uint32_t));
+                moe_dma_.down_sm[s] = state_.alloc<__half2>(max_dn_sm / sizeof(__half2));
+            }
+            moe_dma_.gate_up_q_bytes = max_gu_q;
+            moe_dma_.gate_up_sm_bytes = max_gu_sm;
+            moe_dma_.down_q_bytes = max_dn_q;
+            moe_dma_.down_sm_bytes = max_dn_sm;
+            moe_tmp_.dma = &moe_dma_;
+            if (opt_.mtp) v_moe_tmp_.dma = &moe_dma_;
+            const size_t total_dma_bytes = 2 * (max_gu_q + max_gu_sm + max_dn_q + max_dn_sm);
+            std::fprintf(stderr, "Qwen4 MoE DMA staging: %.1f MiB VRAM (2 slots)\n",
+                         double(total_dma_bytes) / (1024.0 * 1024.0));
         }
     }
 
@@ -1976,6 +2125,93 @@ private:
         seq.position = pos + 1;
     }
 
+    size_t prof_rec(size_t& cursor) const {
+        if (!prof_enabled_ || cursor >= prof_events_.size()) return 0;
+        const size_t id = cursor++;
+        check(cudaEventRecord(prof_events_[id], stream_.value));
+        return id;
+    }
+
+    double prof_elapsed(size_t a, size_t b) const {
+        if (b <= a || b >= prof_events_.size()) return 0.0;
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, prof_events_[a], prof_events_[b]));
+        return double(ms);
+    }
+
+    void accumulate_gpu_prof(ProfStats& st, size_t e_start, size_t e_emb,
+                             size_t e_fmix, size_t e_head, size_t last_idx, bool has_logits) {
+        if (!prof_enabled_ || last_idx == 0) return;
+        check(cudaEventSynchronize(prof_events_[last_idx]));
+        st.embed_ms += prof_elapsed(e_start, e_emb);
+        size_t tail_anchor = e_emb;
+        for (const auto& lp : prof_layers_) {
+            st.ple_ms += prof_elapsed(lp.start, lp.ple);
+            st.mix_ms += prof_elapsed(lp.ple, lp.amix);
+            if (lp.sparse) st.sparse_ms += prof_elapsed(lp.amix, lp.attn);
+            else st.lin_ms += prof_elapsed(lp.amix, lp.attn);
+            st.mix_ms += prof_elapsed(lp.attn, lp.mmix);
+            if (lp.offloaded) st.moe_off_ms += prof_elapsed(lp.mmix, lp.moe);
+            else st.moe_vram_ms += prof_elapsed(lp.mmix, lp.moe);
+            st.mix_ms += prof_elapsed(lp.moe, lp.inj);
+            tail_anchor = lp.inj;
+        }
+        if (has_logits) {
+            st.mix_ms += prof_elapsed(tail_anchor, e_fmix);
+            st.lm_head_ms += prof_elapsed(e_fmix, e_head);
+        }
+    }
+
+    void record_mtp_cycle_wall(std::chrono::steady_clock::time_point tp0,
+                               std::chrono::steady_clock::time_point tp1,
+                               std::chrono::steady_clock::time_point tp2,
+                               std::chrono::steady_clock::time_point tp3,
+                               std::chrono::steady_clock::time_point tp4) {
+        auto ms_diff = [](auto a, auto b) {
+            return std::chrono::duration<double, std::milli>(b - a).count();
+        };
+        prof_mtp_.propose_ms += ms_diff(tp0, tp1);
+        prof_mtp_.verify_wall_ms += ms_diff(tp1, tp2);
+        prof_mtp_.sample_ms += ms_diff(tp2, tp3);
+        prof_mtp_.commit_ms += ms_diff(tp3, tp4);
+        prof_mtp_.wall_ms += ms_diff(tp0, tp4);
+        ++prof_mtp_.count;
+        if (prof_mtp_.count >= 100) flush_profile(false);
+    }
+
+    void flush_profile(bool force) {
+        if (!prof_enabled_) return;
+        if (prof_mtp_.count >= (force ? 1 : 100)) {
+            const double inv = 1.0 / prof_mtp_.count;
+            const double gpu_sum = prof_mtp_.embed_ms + prof_mtp_.ple_ms + prof_mtp_.mix_ms +
+                                   prof_mtp_.lin_ms + prof_mtp_.sparse_ms + prof_mtp_.moe_vram_ms +
+                                   prof_mtp_.moe_off_ms + prof_mtp_.lm_head_ms;
+            std::fprintf(stderr,
+                         "[qwen4_prof] mtp cycles=%d wall=%.2fms (propose=%.2f verify_wall=%.2f [gpu=%.2f: emb=%.2f ple=%.2f mix=%.2f lin=%.2f qsa=%.2f moe_vram=%.2f moe_off=%.2f head=%.2f] sample=%.2f commit=%.2f)\n",
+                         prof_mtp_.count, prof_mtp_.wall_ms * inv, prof_mtp_.propose_ms * inv,
+                         prof_mtp_.verify_wall_ms * inv, gpu_sum * inv, prof_mtp_.embed_ms * inv,
+                         prof_mtp_.ple_ms * inv, prof_mtp_.mix_ms * inv, prof_mtp_.lin_ms * inv,
+                         prof_mtp_.sparse_ms * inv, prof_mtp_.moe_vram_ms * inv,
+                         prof_mtp_.moe_off_ms * inv, prof_mtp_.lm_head_ms * inv,
+                         prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
+            prof_mtp_ = {};
+        }
+        if (prof_plain_.count >= (force ? 1 : 100)) {
+            const double inv = 1.0 / prof_plain_.count;
+            const double gpu_sum = prof_plain_.embed_ms + prof_plain_.ple_ms + prof_plain_.mix_ms +
+                                   prof_plain_.lin_ms + prof_plain_.sparse_ms + prof_plain_.moe_vram_ms +
+                                   prof_plain_.moe_off_ms + prof_plain_.lm_head_ms;
+            std::fprintf(stderr,
+                         "[qwen4_prof] plain steps=%d wall=%.2fms [gpu=%.2f: emb=%.2f ple=%.2f mix=%.2f lin=%.2f qsa=%.2f moe_vram=%.2f moe_off=%.2f head=%.2f]\n",
+                         prof_plain_.count, prof_plain_.wall_ms * inv, gpu_sum * inv,
+                         prof_plain_.embed_ms * inv, prof_plain_.ple_ms * inv, prof_plain_.mix_ms * inv,
+                         prof_plain_.lin_ms * inv, prof_plain_.sparse_ms * inv,
+                         prof_plain_.moe_vram_ms * inv, prof_plain_.moe_off_ms * inv,
+                         prof_plain_.lm_head_ms * inv);
+            prof_plain_ = {};
+        }
+    }
+
     void verify_pair(int t0, int t1, int pos) {
         auto& seq = sequence();
         const auto& c = cfg_;
@@ -1988,6 +2224,10 @@ private:
         const int h = c.hidden, f = features();
         constexpr int threads = 256;
 
+        size_t pc = 0;
+        if (prof_enabled_) prof_layers_.resize(layers_.size());
+        const size_t e_start = prof_rec(pc);
+
         host_hidden_.clear();
         const int pair[2] = {t0, t1};
         check(cudaMemcpyAsync(v_tok_, pair, sizeof(pair), cudaMemcpyHostToDevice, stream));
@@ -1995,6 +2235,7 @@ private:
         embed(embeddings_, v_tok_ + 1, v_branch_ + h, stream);
         broadcast_streams_seq<<<dim3((h + threads - 1) / threads, 2), threads, 0, stream>>>(
             v_branch_, v_residual_, q.streams, h);
+        const size_t e_emb = prof_rec(pc);
 
         const size_t conv_elems = size_t(linear_width()) * 3;
         const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
@@ -2004,6 +2245,7 @@ private:
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto& layer = layers_[i];
             auto& cache = seq.layers[i];
+            const size_t l_start = prof_rec(pc);
             if (layer.ple) {
                 seq.index->append(t0, rows0_);
                 const auto st = seq.index->state();
@@ -2015,8 +2257,10 @@ private:
                                q.streams, h, pos, c.eps, stream);
                 ++ple_i;
             }
+            const size_t l_ple = prof_rec(pc);
             qwen4_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
                                     q.streams, h, c.eps, stream);
+            const size_t l_amix = prof_rec(pc);
             if (layer.sparse) {
                 qwen4_sparse_attention_pair(sparse_, layer.qsa, cache.qsa, sparse_tmp_, v_sparse_tmp_,
                                             v_mixed_, v_branch_, snap_index_sum_ + sp_i * q.index_dim,
@@ -2030,20 +2274,34 @@ private:
                                             c.lin_k_heads, c.lin_v_heads, c.eps, stream);
                 ++lin_i;
             }
+            const size_t l_attn = prof_rec(pc);
             qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
 
             qwen4_mix_residual_pair(layer.mlp_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
                                     q.streams, h, c.eps, stream);
+            const size_t l_mmix = prof_rec(pc);
             qwen4_moe_pair(layer.mlp, v_moe_tmp_, v_mixed_, v_branch_, host_logits_pair_,
                            routes0_, routes1_, q.normalize_topk, stream);
+            const size_t l_moe = prof_rec(pc);
             qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+            const size_t l_inj = prof_rec(pc);
+            if (prof_enabled_) {
+                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
+                                 layer.mlp.host_down_q || layer.mlp.host_down_sm;
+                prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj, layer.sparse, off};
+            }
         }
 
         qwen4_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_mixed_, nullptr,
                                 q.streams, h, c.eps, stream);
         xsum32(v_mixed_, v_mix_tmp_.sums, 2 * h, stream);
+        const size_t e_fmix = prof_rec(pc);
         gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,
                     v_mixed_ + h, v_mix_tmp_.sums + h / 32, v_logits_ + c.vocab, stream);
+        const size_t e_head = prof_rec(pc);
+        if (prof_enabled_) {
+            accumulate_gpu_prof(prof_mtp_, e_start, e_emb, e_fmix, e_head, e_head, true);
+        }
         seq.position += 2;
     }
 
@@ -2087,34 +2345,54 @@ private:
         const auto& q = c.qwen4;
         const auto stream = stream_.value;
         const int h = c.hidden;
+        using Clock = std::chrono::steady_clock;
+        const bool p_active = prof_enabled_ && need_logits;
+        const auto fw0 = p_active ? Clock::now() : Clock::time_point{};
+        size_t pc = 0;
+        if (p_active) prof_layers_.resize(layers_.size());
+
         host_hidden_.clear();
         check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
         const bool proposed = draft(seq, pos, propose);
+        const size_t e_start = p_active ? prof_rec(pc) : 0;
         embed(embeddings_, token_, residual_, stream);
         for (int i = 1; i < q.streams; ++i) {
             check(cudaMemcpyAsync(residual_ + i * h, residual_, h * sizeof(float), cudaMemcpyDeviceToDevice, stream));
         }
+        const size_t e_emb = p_active ? prof_rec(pc) : 0;
         dump(residual_, features());
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto& layer = layers_[i];
             auto& cache = seq.layers[i];
+            const size_t l_start = p_active ? prof_rec(pc) : 0;
             if (layer.ple) {
                 seq.index->append(token, rows_);
                 qwen4_ple(layer.ple_weights, ple_tmp_, *ngrams_, rows_, residual_, cache.ple_history,
                           q.streams, h, pos, c.eps, stream);
             }
+            const size_t l_ple = p_active ? prof_rec(pc) : 0;
             qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, q.streams, h, c.eps, stream);
+            const size_t l_amix = p_active ? prof_rec(pc) : 0;
             if (layer.sparse) {
                 qwen4_sparse_attention(sparse_, layer.qsa, cache.qsa, sparse_tmp_, mixed_, branch_, pos, stream);
             } else {
                 qwen4_linear_attention(layer.linear, linear_tmp_, mixed_, branch_, cache.conv, cache.recurrent,
                                        c.lin_k_heads, c.lin_v_heads, c.eps, stream);
             }
+            const size_t l_attn = p_active ? prof_rec(pc) : 0;
             qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
 
             qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, q.streams, h, c.eps, stream);
+            const size_t l_mmix = p_active ? prof_rec(pc) : 0;
             qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, q.normalize_topk, stream);
+            const size_t l_moe = p_active ? prof_rec(pc) : 0;
             qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
+            const size_t l_inj = p_active ? prof_rec(pc) : 0;
+            if (p_active) {
+                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
+                                 layer.mlp.host_down_q || layer.mlp.host_down_sm;
+                prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj, layer.sparse, off};
+            }
             dump(residual_, features());
         }
         if (opt_.mtp) {
@@ -2125,11 +2403,20 @@ private:
             qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
             dump(mixed_, h);
             xsum32(mixed_, mix_tmp_.sums, h, stream);
+            const size_t e_fmix = p_active ? prof_rec(pc) : 0;
             if (proposed) {
                 gemv_q_pair(lm_head_, mixed_, mix_tmp_.sums, seq.logits,
                             mtp_head_input_, mtp_head_sums_, mtp_logits_, stream);
             } else {
                 gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+            }
+            const size_t e_head = p_active ? prof_rec(pc) : 0;
+            if (p_active) {
+                accumulate_gpu_prof(prof_plain_, e_start, e_emb, e_fmix, e_head, e_head, true);
+                const auto fw1 = Clock::now();
+                prof_plain_.wall_ms += std::chrono::duration<double, std::milli>(fw1 - fw0).count();
+                ++prof_plain_.count;
+                if (prof_plain_.count >= 100) flush_profile(false);
             }
         }
         ++seq.position;

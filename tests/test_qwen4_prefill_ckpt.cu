@@ -961,6 +961,99 @@ int main() try {
         }
     }
 
+    // Test 9: Qwen4 weight offload + DMA staging + shared weight_vram_mb budget parity
+    {
+        std::printf("Running Qwen4 MoE DMA offload & shared budget suite\n");
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "64");
+
+        qv::EngineOptions o_full;
+        o_full.max_ctx = 64;
+        o_full.n_seq = 1;
+        o_full.mtp = true;
+        o_full.mtp_depth = 1;
+        o_full.kv_mode = 2;
+        o_full.weight_vram_mb = -1;
+
+        qv::EngineOptions o_off = o_full;
+        o_off.weight_vram_mb = 0; // offloads main + MTP weights to host RAM and activates MoE DMA staging
+
+        auto eng_ref = qv::make_cuda_engine(mf, o_full);
+        auto eng_off = qv::make_cuda_engine(mf, o_off);
+        check_cond("offload weight_vram_mb=0 reduces weight VRAM",
+                   eng_off->device_bytes_weights() == 0 && eng_ref->device_bytes_weights() > 0);
+
+        auto max_abs_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+            if (a.size() != b.size()) return std::numeric_limits<double>::infinity();
+            double m = 0.0;
+            for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::abs(double(a[i]) - double(b[i])));
+            return m;
+        };
+
+        // 9a: prefill + plain step (exercises qwen4_moe DMA path)
+        eng_ref->reset();
+        eng_ref->prefill(prompt.data(), T, 0);
+        int first_ref = eng_ref->argmax();
+        eng_ref->step(first_ref, T);
+        std::vector<float> ref_step_logits;
+        eng_ref->logits(ref_step_logits);
+
+        eng_off->reset();
+        eng_off->prefill(prompt.data(), T, 0);
+        int first_off = eng_off->argmax();
+        eng_off->step(first_off, T);
+        std::vector<float> off_step_logits;
+        eng_off->logits(off_step_logits);
+
+        const double step_diff = max_abs_diff(ref_step_logits, off_step_logits);
+        std::printf("    DMA plain step max_diff=%.3e\n", step_diff);
+        check_cond("DMA plain step parity (ids & logits)",
+                   first_off == first_ref && step_diff <= 1e-5);
+
+        // 9b: MTP decode_greedy (exercises qwen4_moe_pair + mtp_step DMA paths)
+        eng_ref->reset();
+        eng_ref->prefill(prompt.data(), T, 0);
+        int g_ref0 = eng_ref->argmax();
+        std::vector<int> g_ref;
+        eng_ref->decode_greedy(g_ref0, T, 16, g_ref, false);
+        eng_ref->step(g_ref.back(), T + 16);
+        std::vector<float> g_ref_logits;
+        eng_ref->logits(g_ref_logits);
+
+        eng_off->reset();
+        eng_off->prefill(prompt.data(), T, 0);
+        int g_off0 = eng_off->argmax();
+        std::vector<int> g_off;
+        eng_off->decode_greedy(g_off0, T, 16, g_off, false);
+        eng_off->step(g_off.back(), T + 16);
+        std::vector<float> g_off_logits;
+        eng_off->logits(g_off_logits);
+
+        const double mtp_diff = max_abs_diff(g_ref_logits, g_off_logits);
+        std::printf("    DMA MTP greedy max_diff=%.3e\n", mtp_diff);
+        check_cond("DMA MTP greedy parity (ids & logits)",
+                   g_off0 == g_ref0 && g_off == g_ref && mtp_diff <= 1e-5);
+
+        // 9c: MTP speculative sampling parity
+        qv::SpecSamplingParams ssp;
+        ssp.temperature = 1.2f;
+        ssp.top_k = 0;
+        ssp.top_p = 1.0f;
+        ssp.min_p = 0.0f;
+        ssp.seed = 42;
+
+        eng_ref->reset();
+        eng_ref->prefill(prompt.data(), T, 0);
+        std::vector<int> s_ref, s_off;
+        eng_ref->decode_speculative(eng_ref->argmax(), T, 16, ssp, s_ref);
+
+        eng_off->reset();
+        eng_off->prefill(prompt.data(), T, 0);
+        eng_off->decode_speculative(eng_off->argmax(), T, 16, ssp, s_off);
+        check_cond("DMA MTP speculative parity (T=1.2)",
+                   s_off == s_ref);
+    }
+
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
     return fails ? 1 : 0;
 } catch (const std::exception& e) {

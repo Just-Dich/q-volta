@@ -117,6 +117,59 @@ QMat expert_at(QMat first, int index) {
     return first;
 }
 
+bool expert_uses_dma(const Qwen4MoeWeights& w, const Qwen4MoeDma* dma) {
+    return dma != nullptr && dma->copy_stream != nullptr &&
+           !w.expert_gate_up.sm8 && !w.expert_down.sm8 &&
+           (w.host_gate_up_q || w.host_gate_up_sm || w.host_down_q || w.host_down_sm);
+}
+
+void validate_dma_capacity(const Qwen4MoeWeights& w, const Qwen4MoeDma& d) {
+    const size_t gu_q_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits * sizeof(uint32_t);
+    const size_t gu_sm_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * sizeof(__half2);
+    const size_t dn_q_bytes = size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits * sizeof(uint32_t);
+    const size_t dn_sm_bytes = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * sizeof(__half2);
+    if ((w.host_gate_up_q && (gu_q_bytes > d.gate_up_q_bytes || !d.gate_up_q[0] || !d.gate_up_q[1])) ||
+        (w.host_gate_up_sm && (gu_sm_bytes > d.gate_up_sm_bytes || !d.gate_up_sm[0] || !d.gate_up_sm[1])) ||
+        (w.host_down_q && (dn_q_bytes > d.down_q_bytes || !d.down_q[0] || !d.down_q[1])) ||
+        (w.host_down_sm && (dn_sm_bytes > d.down_sm_bytes || !d.down_sm[0] || !d.down_sm[1]))) {
+        throw std::runtime_error("Qwen4 MoE DMA staging capacity is insufficient");
+    }
+}
+
+void stage_expert_async(const Qwen4MoeWeights& w, const Qwen4MoeDma& d, int expert, int slot, bool wait_compute) {
+    if (wait_compute) {
+        QV_CUDA_CHECK(cudaStreamWaitEvent(d.copy_stream, d.compute_done[slot], 0));
+    }
+    const size_t gu_q_elems = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits;
+    const size_t gu_sm_elems = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift);
+    const size_t dn_q_elems = size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits;
+    const size_t dn_sm_elems = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift);
+    if (w.host_gate_up_q) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_q[slot], w.host_gate_up_q + size_t(expert) * gu_q_elems,
+                                      gu_q_elems * sizeof(uint32_t), cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    if (w.host_gate_up_sm) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_sm[slot], w.host_gate_up_sm + size_t(expert) * gu_sm_elems,
+                                      gu_sm_elems * sizeof(__half2), cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    if (w.host_down_q) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.down_q[slot], w.host_down_q + size_t(expert) * dn_q_elems,
+                                      dn_q_elems * sizeof(uint32_t), cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    if (w.host_down_sm) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.down_sm[slot], w.host_down_sm + size_t(expert) * dn_sm_elems,
+                                      dn_sm_elems * sizeof(__half2), cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    QV_CUDA_CHECK(cudaEventRecord(d.copy_done[slot], d.copy_stream));
+}
+
+QMat staged_mat(QMat base, int expert, bool use_q_buf, uint32_t* q_buf, bool use_sm_buf, __half2* sm_buf) {
+    QMat m = expert_at(base, expert);
+    if (use_q_buf) m.q = q_buf;
+    if (use_sm_buf) m.sm = sm_buf;
+    return m;
+}
+
 } // namespace
 
 void qwen4_select_experts(std::span<const float> logits,
@@ -175,13 +228,38 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     QV_CUDA_CHECK(cudaMemsetAsync(output, 0, size_t(hidden) * sizeof(float), stream));
     const auto gate_cfg = expert_gemv_cfg(w.expert_gate_up);
     const auto down_cfg = expert_gemv_cfg(w.expert_down);
-    for (const auto& route : routes) {
-        const QMat gate_up = expert_at(w.expert_gate_up, route.expert);
-        const QMat down = expert_at(w.expert_down, route.expert);
+    auto run_expert = [&](const QMat& gate_up, const QMat& down, float weight) {
         gemv_q(gate_up, input, tmp.input_sums, tmp.gate_up, nullptr, stream, gate_cfg);
         silu_mul(tmp.gate_up, tmp.gate_up + down.K, tmp.activated, tmp.act_sums, down.K, stream);
         gemv_q(down, tmp.activated, tmp.act_sums, tmp.down, nullptr, stream, down_cfg);
-        scaled_add<<<blocks, threads, 0, stream>>>(output, tmp.down, route.weight, hidden);
+        scaled_add<<<blocks, threads, 0, stream>>>(output, tmp.down, weight, hidden);
+    };
+    if (expert_uses_dma(w, tmp.dma) && !routes.empty()) {
+        const auto& dma = *tmp.dma;
+        validate_dma_capacity(w, dma);
+        bool slot_used[2] = {false, false};
+        stage_expert_async(w, dma, routes[0].expert, 0, false);
+        for (size_t idx = 0; idx < routes.size(); ++idx) {
+            const int slot = int(idx & 1);
+            if (idx + 1 < routes.size()) {
+                stage_expert_async(w, dma, routes[idx + 1].expert, slot ^ 1, slot_used[slot ^ 1]);
+            }
+            QV_CUDA_CHECK(cudaStreamWaitEvent(stream, dma.copy_done[slot], 0));
+            const QMat gate_up = staged_mat(w.expert_gate_up, routes[idx].expert,
+                                            w.host_gate_up_q != nullptr, dma.gate_up_q[slot],
+                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot]);
+            const QMat down = staged_mat(w.expert_down, routes[idx].expert,
+                                         w.host_down_q != nullptr, dma.down_q[slot],
+                                         w.host_down_sm != nullptr, dma.down_sm[slot]);
+            run_expert(gate_up, down, routes[idx].weight);
+            QV_CUDA_CHECK(cudaEventRecord(dma.compute_done[slot], stream));
+            slot_used[slot] = true;
+        }
+    } else {
+        for (const auto& route : routes) {
+            run_expert(expert_at(w.expert_gate_up, route.expert),
+                       expert_at(w.expert_down, route.expert), route.weight);
+        }
     }
 
     const int shared_width = w.shared_down_proj.K;
@@ -239,15 +317,9 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
 
     const auto gate_cfg = expert_gemv_cfg(w.expert_gate_up);
     const auto down_cfg = expert_gemv_cfg(w.expert_down);
-    auto run_single = [&](int expert, float weight, const float* x, const float* xs, float* y) {
-        const QMat gate_up = expert_at(w.expert_gate_up, expert);
-        const QMat down = expert_at(w.expert_down, expert);
-        gemv_q(gate_up, x, xs, gu0, nullptr, stream, gate_cfg);
-        silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
-        gemv_q(down, act0, as0, dn0, nullptr, stream, down_cfg);
-        scaled_add<<<blocks, threads, 0, stream>>>(y, dn0, weight, hidden);
-    };
-
+    struct PairTask { int expert; float w0; float w1; int mode; }; // 0=t0, 1=t1, 2=pair
+    std::vector<PairTask> tasks;
+    tasks.reserve(routes0.size() + routes1.size());
     std::vector<bool> matched1(routes1.size(), false);
     for (const auto& r0 : routes0) {
         int match_idx = -1;
@@ -259,22 +331,63 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
             }
         }
         if (match_idx >= 0) {
-            const float w1 = routes1[size_t(match_idx)].weight;
-            const QMat gate_up = expert_at(w.expert_gate_up, r0.expert);
-            const QMat down = expert_at(w.expert_down, r0.expert);
-            gemv_q_pair(gate_up, x0, s0, gu0, x1, s1, gu1, stream);
-            silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
-            silu_mul(gu1, gu1 + inter, act1, as1, inter, stream);
-            gemv_q_pair(down, act0, as0, dn0, act1, as1, dn1, stream);
-            scaled_add<<<blocks, threads, 0, stream>>>(y0, dn0, r0.weight, hidden);
-            scaled_add<<<blocks, threads, 0, stream>>>(y1, dn1, w1, hidden);
+            tasks.push_back({r0.expert, r0.weight, routes1[size_t(match_idx)].weight, 2});
         } else {
-            run_single(r0.expert, r0.weight, x0, s0, y0);
+            tasks.push_back({r0.expert, r0.weight, 0.0f, 0});
         }
     }
     for (size_t j = 0; j < routes1.size(); ++j) {
         if (!matched1[j]) {
-            run_single(routes1[j].expert, routes1[j].weight, x1, s1, y1);
+            tasks.push_back({routes1[j].expert, 0.0f, routes1[j].weight, 1});
+        }
+    }
+
+    auto run_single = [&](const QMat& gate_up, const QMat& down, float weight,
+                          const float* x, const float* xs, float* y) {
+        gemv_q(gate_up, x, xs, gu0, nullptr, stream, gate_cfg);
+        silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
+        gemv_q(down, act0, as0, dn0, nullptr, stream, down_cfg);
+        scaled_add<<<blocks, threads, 0, stream>>>(y, dn0, weight, hidden);
+    };
+    auto run_task = [&](const PairTask& t, const QMat& gate_up, const QMat& down) {
+        if (t.mode == 2) {
+            gemv_q_pair(gate_up, x0, s0, gu0, x1, s1, gu1, stream);
+            silu_mul(gu0, gu0 + inter, act0, as0, inter, stream);
+            silu_mul(gu1, gu1 + inter, act1, as1, inter, stream);
+            gemv_q_pair(down, act0, as0, dn0, act1, as1, dn1, stream);
+            scaled_add<<<blocks, threads, 0, stream>>>(y0, dn0, t.w0, hidden);
+            scaled_add<<<blocks, threads, 0, stream>>>(y1, dn1, t.w1, hidden);
+        } else if (t.mode == 0) {
+            run_single(gate_up, down, t.w0, x0, s0, y0);
+        } else {
+            run_single(gate_up, down, t.w1, x1, s1, y1);
+        }
+    };
+
+    if (expert_uses_dma(w, tmp.dma) && !tasks.empty()) {
+        const auto& dma = *tmp.dma;
+        validate_dma_capacity(w, dma);
+        bool slot_used[2] = {false, false};
+        stage_expert_async(w, dma, tasks[0].expert, 0, false);
+        for (size_t idx = 0; idx < tasks.size(); ++idx) {
+            const int slot = int(idx & 1);
+            if (idx + 1 < tasks.size()) {
+                stage_expert_async(w, dma, tasks[idx + 1].expert, slot ^ 1, slot_used[slot ^ 1]);
+            }
+            QV_CUDA_CHECK(cudaStreamWaitEvent(stream, dma.copy_done[slot], 0));
+            const QMat gate_up = staged_mat(w.expert_gate_up, tasks[idx].expert,
+                                            w.host_gate_up_q != nullptr, dma.gate_up_q[slot],
+                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot]);
+            const QMat down = staged_mat(w.expert_down, tasks[idx].expert,
+                                         w.host_down_q != nullptr, dma.down_q[slot],
+                                         w.host_down_sm != nullptr, dma.down_sm[slot]);
+            run_task(tasks[idx], gate_up, down);
+            QV_CUDA_CHECK(cudaEventRecord(dma.compute_done[slot], stream));
+            slot_used[slot] = true;
+        }
+    } else {
+        for (const auto& t : tasks) {
+            run_task(t, expert_at(w.expert_gate_up, t.expert), expert_at(w.expert_down, t.expert));
         }
     }
 

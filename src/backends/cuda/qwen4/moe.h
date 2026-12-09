@@ -14,6 +14,25 @@ struct Qwen4MoeWeights {
     QMat shared_gate_proj;
     QMat shared_up_proj;
     QMat shared_down_proj;
+    // Optional pinned host pointers for offloaded stacked expert weights (null when resident in VRAM).
+    const uint32_t* host_gate_up_q = nullptr;
+    const __half2* host_gate_up_sm = nullptr;
+    const uint32_t* host_down_q = nullptr;
+    const __half2* host_down_sm = nullptr;
+};
+
+struct Qwen4MoeDma {
+    cudaStream_t copy_stream = nullptr;
+    cudaEvent_t copy_done[2] = {nullptr, nullptr};
+    cudaEvent_t compute_done[2] = {nullptr, nullptr};
+    uint32_t* gate_up_q[2] = {nullptr, nullptr};
+    __half2* gate_up_sm[2] = {nullptr, nullptr};
+    uint32_t* down_q[2] = {nullptr, nullptr};
+    __half2* down_sm[2] = {nullptr, nullptr};
+    size_t gate_up_q_bytes = 0;
+    size_t gate_up_sm_bytes = 0;
+    size_t down_q_bytes = 0;
+    size_t down_sm_bytes = 0;
 };
 
 struct Qwen4MoeScratch {
@@ -23,6 +42,7 @@ struct Qwen4MoeScratch {
     float* down;       // hidden
     float* input_sums; // hidden / 32
     float* act_sums;   // max(expert_width, shared_width) / 32
+    Qwen4MoeDma* dma = nullptr;
 };
 
 struct Qwen4MoeSeqScratch {
