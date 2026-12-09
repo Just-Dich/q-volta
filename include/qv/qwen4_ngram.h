@@ -46,9 +46,17 @@ struct Qwen4NgramRow {
     int group;
 };
 
+enum class Qwen4NgramPreload {
+    Off,    // lazy mmap + MADV_RANDOM + coalesced MADV_WILLNEED (no mlock)
+    Force,  // unconditional sequential page-cache warmup (+ optional mlock; no MADV_RANDOM/MADV_WILLNEED)
+    Auto,   // sequential page-cache warmup when MemAvailable >= size + 1024 MiB, else fall back to Off
+};
+
 class Qwen4NgramTable {
 public:
-    explicit Qwen4NgramTable(const std::string& path, bool preload = false, bool mlock = true);
+    explicit Qwen4NgramTable(const std::string& path,
+                             Qwen4NgramPreload preload = Qwen4NgramPreload::Auto,
+                             bool mlock = true);
     ~Qwen4NgramTable();
     Qwen4NgramTable(const Qwen4NgramTable&) = delete;
     Qwen4NgramTable& operator=(const Qwen4NgramTable&) = delete;

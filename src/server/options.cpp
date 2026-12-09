@@ -40,10 +40,15 @@ const OwnFlag kOwn[] = {
     {"--image-max-side", "image-max-side", 1}, {"--image-token", "image-token", 1}, {"--mlock", "mlock", 0}, {"--no-mlock", "no-mlock", 0}, {"--mmap", "mmap", 0}, {"--no-mmap", "no-mmap", 0}, {"--mock-delay-us", "mock-delay-us", 1},
     {"--checkpoint-slots", "checkpoint-slots", 1}, {"--checkpoint-ram-mb", "checkpoint-ram-mb", 1}, {"--checkpoint-min-tokens", "checkpoint-min-tokens", 1}, {"--checkpoint-align", "checkpoint-align", 1},
     {"--weight-vram-mb", "weight-vram-mb", 1}, {"--weight-vram-mib", "weight-vram-mb", 1},
-    {"--ngram-preload", "ngram-preload", 0}, {"--no-ngram-preload", "no-ngram-preload", 0},
+    {"--ngram-preload", "ngram-preload", 2}, {"--no-ngram-preload", "no-ngram-preload", 0},
     {"--ngram-mlock", "ngram-mlock", 0}, {"--no-ngram-mlock", "no-ngram-mlock", 0},
     {"--checkpoint-mlock", "checkpoint-mlock", 0}, {"--no-checkpoint-mlock", "no-checkpoint-mlock", 0},
 };
+
+std::string lower_ascii(std::string s) {
+    for (char& ch : s) ch = (char)std::tolower((unsigned char)ch);
+    return s;
+}
 
 bool truthy(const std::string& v) { return v == "1" || v == "on" || v == "enabled" || v == "true" || v == "yes"; }
 bool falsey(const std::string& v) { return v == "0" || v == "off" || v == "disabled" || v == "false" || v == "no"; }
@@ -254,8 +259,13 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
                 o.weight_vram_mb = (int64_t)v;
             } catch (...) { fail("invalid value '" + val + "' for " + flag); }
         }
-    } else if (c == "ngram-preload") o.ngram_preload = 1;
-    else if (c == "no-ngram-preload") o.ngram_preload = 0;
+    } else if (c == "ngram-preload") {
+        const std::string l = lower_ascii(val);
+        if (l == "auto") o.ngram_preload = 2;
+        else if (truthy(l)) o.ngram_preload = 1;
+        else if (falsey(l)) o.ngram_preload = 0;
+        else fail("invalid value '" + val + "' for " + flag + " (expected true|false|auto)");
+    } else if (c == "no-ngram-preload") o.ngram_preload = 0;
     else if (c == "ngram-mlock") o.ngram_mlock = 1;
     else if (c == "no-ngram-mlock") o.ngram_mlock = 0;
     else if (c == "checkpoint-mlock") o.checkpoint_mlock = true;
@@ -332,8 +342,11 @@ int parse_args(int argc, char** argv, Options& o, bool& exit_now) {
                 else { std::fprintf(stderr, "error: expected value for argument: %s\n", a.c_str()); return 1; }
             } else if (r.arg == 2) {
                 if (has_inline) val = inline_val;
-                else if (i + 1 < argc && (truthy(argv[i + 1]) || falsey(argv[i + 1]) || std::string(argv[i + 1]) == "auto")) val = argv[++i];
-                else val = "on";
+                else if (i + 1 < argc) {
+                    const std::string next = lower_ascii(argv[i + 1]);
+                    if (truthy(next) || falsey(next) || next == "auto") val = argv[++i];
+                    else val = "on";
+                } else val = "on";
             }
             given.insert(r.canon);
             if (!handled().count(r.canon) && !r.own) o.warnings.push_back("flag " + a + " is accepted for llama-server compatibility but has no effect in qv_server");

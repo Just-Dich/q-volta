@@ -26,7 +26,7 @@ struct Options {
     int batch = 0, ubatch = 0, prefill_chunk = 0;
     int kv_mode = 0, kv4_kmode = 0;
     int64_t weight_vram_mb = -1;  // --weight-vram-mb N: max VRAM MiB for Qwen4 weights (-1 = auto / env)
-    int ngram_preload = -1;       // --ngram-preload / --no-ngram-preload (-1 = unset / env)
+    int ngram_preload = -1;       // --ngram-preload [on|off|auto] / --no-ngram-preload (-1 = unset / env -> auto, 0 = off, 1 = force, 2 = auto)
     int ngram_mlock = -1;         // --ngram-mlock / --no-ngram-mlock (-1 = default ON / env)
     bool mtp = false;
     int mtp_depth = 1;

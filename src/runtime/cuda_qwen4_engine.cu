@@ -209,7 +209,7 @@ public:
             auto path = std::filesystem::path(model.bin_path);
             path.replace_extension();
             ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv",
-                                                        ngram_preload_enabled(), ngram_mlock_enabled());
+                                                        ngram_preload_mode(), ngram_mlock_enabled());
             rows_.resize(ngrams_->make_index().head_count());
             if (rows_.size() * ngrams_->row_width() != size_t(q.ple_width)) {
                 throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
@@ -740,13 +740,17 @@ private:
         if (count) check(cudaMemsetAsync(p, 0, count * sizeof(T), stream_.value));
     }
 
-    bool ngram_preload_enabled() const {
-        if (opt_.ngram_preload >= 0) return opt_.ngram_preload != 0;
+    Qwen4NgramPreload ngram_preload_mode() const {
+        if (opt_.ngram_preload == 0) return Qwen4NgramPreload::Off;
+        if (opt_.ngram_preload == 1) return Qwen4NgramPreload::Force;
+        if (opt_.ngram_preload == 2) return Qwen4NgramPreload::Auto;
         const char* setting = std::getenv("QV_QWEN4_NGRAM_PRELOAD");
-        if (!setting || !*setting) return false;
+        if (!setting || !*setting) return Qwen4NgramPreload::Auto;
         std::string v(setting);
         for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        return !(v == "0" || v == "false" || v == "off" || v == "no" || v == "disabled");
+        if (v == "auto") return Qwen4NgramPreload::Auto;
+        if (v == "0" || v == "false" || v == "off" || v == "no" || v == "disabled") return Qwen4NgramPreload::Off;
+        return Qwen4NgramPreload::Force;
     }
 
     bool ngram_mlock_enabled() const {

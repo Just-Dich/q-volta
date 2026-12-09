@@ -107,8 +107,8 @@ void Qwen4NgramIndex::append(int32_t token, std::span<int64_t> rows) {
     }
 }
 
-Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload, bool mlock)
-    : file_(ModelFile::open(path)), preloaded_(preload) {
+Qwen4NgramTable::Qwen4NgramTable(const std::string& path, Qwen4NgramPreload preload, bool mlock)
+    : file_(ModelFile::open(path)) {
     if (file_.cfg.arch != "qwen4_ngram") {
         throw std::runtime_error("expected a Qwen4 n-gram sidecar");
     }
@@ -149,9 +149,39 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload, bool mlo
         }
         chunks_.push_back({tensor.off_q, tensor.off_sm, codes_stride, metadata_stride, tensor.bits, tensor.group});
     }
+    bool do_preload = false;
+    switch (preload) {
+        case Qwen4NgramPreload::Off:
+            do_preload = false;
+            break;
+        case Qwen4NgramPreload::Force:
+            do_preload = true;
+            break;
+        case Qwen4NgramPreload::Auto:
+            do_preload = true;
+#if defined(__linux__)
+            if (file_.bin_size > 0) {
+                size_t avail = 0;
+                constexpr size_t kMinHeadroom = 1024ull << 20;
+                const size_t required = (file_.bin_size <= std::numeric_limits<size_t>::max() - kMinHeadroom)
+                                            ? (size_t(file_.bin_size) + kMinHeadroom)
+                                            : std::numeric_limits<size_t>::max();
+                if (read_mem_available_bytes(avail) && avail < required) {
+                    std::fprintf(stderr,
+                                 "warning: skipping automatic Qwen4 n-gram preload: need %.1f MiB + 1024 MiB headroom, MemAvailable=%.1f MiB (using lazy mmap with MADV_RANDOM/MADV_WILLNEED; pass --ngram-preload=true to force)\n",
+                                 double(file_.bin_size) / (1024.0 * 1024.0),
+                                 double(avail) / (1024.0 * 1024.0));
+                    do_preload = false;
+                }
+            }
+#endif
+            break;
+    }
+    preloaded_ = do_preload;
+
     size_t preload_total_read = 0;
     double preload_sec = 0.0;
-    if (preload) {
+    if (do_preload) {
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<char> buf(4u << 20);
 #if !defined(_WIN32)
@@ -193,7 +223,7 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload, bool mlo
     constexpr auto mapping = "qwen4_ngram_file";
     file_.blobs.insert_or_assign(mapping, BlobInfo{0, file_.bin_size});
     bytes_ = file_.blob(mapping);
-    if (preload) {
+    if (do_preload) {
 #if !defined(_WIN32)
         if (mlock && !bytes_.empty()) {
             const long ps = ::sysconf(_SC_PAGESIZE);
@@ -271,7 +301,7 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload, bool mlo
 #endif
     }
 #if !defined(_WIN32)
-    if (!preload && !bytes_.empty()) {
+    if (!do_preload && !bytes_.empty()) {
         const long ps = ::sysconf(_SC_PAGESIZE);
         if (ps > 0) {
             const uintptr_t page = static_cast<uintptr_t>(ps);

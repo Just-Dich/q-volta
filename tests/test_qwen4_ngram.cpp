@@ -53,16 +53,28 @@ bool test_table_preload_and_prefetch() {
 
     bool ok = true;
     try {
-        qv::Qwen4NgramTable t_lazy(tmp.string(), false);
-        qv::Qwen4NgramTable t_preload_nomlock(tmp.string(), true, false);
-        qv::Qwen4NgramTable t_preload(tmp.string(), true, true);
-        if (t_lazy.preloaded() || !t_preload_nomlock.preloaded() || !t_preload.preloaded() ||
-            t_lazy.mlocked() || t_preload_nomlock.mlocked()) {
+        qv::Qwen4NgramTable t_lazy(tmp.string(), qv::Qwen4NgramPreload::Off);
+        qv::Qwen4NgramTable t_auto(tmp.string());
+        qv::Qwen4NgramTable t_auto_nomlock(tmp.string(), qv::Qwen4NgramPreload::Auto, false);
+        qv::Qwen4NgramTable t_preload_nomlock(tmp.string(), qv::Qwen4NgramPreload::Force, false);
+        qv::Qwen4NgramTable t_preload(tmp.string(), qv::Qwen4NgramPreload::Force, true);
+        if (t_lazy.preloaded() || t_lazy.mlocked() ||
+            !t_preload_nomlock.preloaded() || t_preload_nomlock.mlocked() ||
+            !t_preload.preloaded() || t_auto_nomlock.mlocked() ||
+            (!t_auto.preloaded() && t_auto.mlocked())) {
             std::cerr << "preloaded()/mlocked() flag mismatch\n";
             ok = false;
         }
+#if !defined(__linux__)
+        if (!t_auto.preloaded() || !t_auto_nomlock.preloaded()) {
+            std::cerr << "auto preload expected enabled on non-Linux\n";
+            ok = false;
+        }
+#endif
         const std::array<int64_t, 4> rows{3, 0, 2, 1};
         t_lazy.prefetch_rows(rows);
+        t_auto.prefetch_rows(rows);
+        t_auto_nomlock.prefetch_rows(rows);
         t_preload_nomlock.prefetch_rows(rows);
         t_preload.prefetch_rows(rows);
 
@@ -70,9 +82,13 @@ bool test_table_preload_and_prefetch() {
             const auto a = t_lazy.row(r);
             const auto b = t_preload.row(r);
             const auto c = t_preload_nomlock.row(r);
+            const auto d = t_auto.row(r);
+            const auto e = t_auto_nomlock.row(r);
             if (a.codes.size() != 32 || a.scale_min.size() != 4 ||
                 a.codes != b.codes || a.scale_min != b.scale_min ||
                 a.codes != c.codes || a.scale_min != c.scale_min ||
+                a.codes != d.codes || a.scale_min != d.scale_min ||
+                a.codes != e.codes || a.scale_min != e.scale_min ||
                 std::memcmp(a.codes.data(), data.data() + size_t(r) * 32, 32) != 0 ||
                 std::memcmp(a.scale_min.data(), data.data() + 128 + size_t(r) * 4, 4) != 0) {
                 std::cerr << "ngram table row mismatch at " << r << '\n';

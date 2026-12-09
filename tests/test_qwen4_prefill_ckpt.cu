@@ -443,6 +443,7 @@ int main() try {
             set_env_var("QV_QWEN4_BATCH_PREFILL", "");
             set_env_var("QV_QWEN4_PREFILL_CHUNK", "");
             set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "");
+            set_env_var("QV_QWEN4_NGRAM_PRELOAD", "");
             std::error_code ec;
             std::filesystem::remove_all(dir, ec);
         }
@@ -601,9 +602,9 @@ int main() try {
         check_cond("offload L2 bit-identical ids+logits", got.ids == ref.ids && got.logits == ref.logits);
     }
 
-    // Test 6: EngineOptions::weight_vram_mb overrides env & EngineOptions::ngram_preload=1 matches default
+    // Test 6: EngineOptions::weight_vram_mb overrides env & EngineOptions::ngram_preload=0/1/2/unset(auto) match
     {
-        std::printf("Running Qwen4 EngineOptions (weight_vram_mb=0, ngram_preload=1) suite\n");
+        std::printf("Running Qwen4 EngineOptions (weight_vram_mb=0, ngram_preload=0/1/2/auto) suite\n");
         set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "999999");
         set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
         set_env_var("QV_QWEN4_PREFILL_CHUNK", "64");
@@ -630,6 +631,34 @@ int main() try {
         const auto gen_b = generate(*eng_b, T, 8);
         check_cond("ngram_preload=1 matches ngram_preload=0 bit-identical ids+logits",
                    gen_a.ids == gen_b.ids && gen_a.logits == gen_b.logits);
+
+        qv::EngineOptions opt_auto = opt_nopreload;
+        opt_auto.ngram_preload = 2;
+        auto eng_c = qv::make_cuda_engine(mf, opt_auto);
+        eng_c->reset();
+        eng_c->prefill(prompt.data(), T, 0);
+        const auto gen_c = generate(*eng_c, T, 8);
+        check_cond("ngram_preload=2 matches ngram_preload=0 bit-identical ids+logits",
+                   gen_a.ids == gen_c.ids && gen_a.logits == gen_c.logits);
+
+        set_env_var("QV_QWEN4_NGRAM_PRELOAD", "");
+        qv::EngineOptions opt_unset = opt_nopreload;
+        opt_unset.ngram_preload = -1;
+        auto eng_d = qv::make_cuda_engine(mf, opt_unset);
+        eng_d->reset();
+        eng_d->prefill(prompt.data(), T, 0);
+        const auto gen_d = generate(*eng_d, T, 8);
+        check_cond("ngram_preload=-1 (unset) matches bit-identical ids+logits",
+                   gen_a.ids == gen_d.ids && gen_a.logits == gen_d.logits);
+
+        set_env_var("QV_QWEN4_NGRAM_PRELOAD", "auto");
+        auto eng_e = qv::make_cuda_engine(mf, opt_unset);
+        eng_e->reset();
+        eng_e->prefill(prompt.data(), T, 0);
+        const auto gen_e = generate(*eng_e, T, 8);
+        check_cond("QV_QWEN4_NGRAM_PRELOAD=auto matches bit-identical ids+logits",
+                   gen_a.ids == gen_e.ids && gen_a.logits == gen_e.logits);
+        set_env_var("QV_QWEN4_NGRAM_PRELOAD", "");
     }
 
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
