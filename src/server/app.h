@@ -255,6 +255,12 @@ class App {
     std::vector<std::vector<PromptCheckpoint>> slot_ckpts_;
     std::vector<char> slot_cacheable_;  // per sequence: whether current VRAM context is eligible for L2 parking
     ParkedCheckpointPool parked_pool_;  // L2 host-RAM parked context pool (LRU, RAM-capped)
+    mutable std::mutex l1_stat_mu_;
+    std::vector<size_t> slot_l1_bytes_;
+    std::vector<size_t> slot_l1_count_;
+    void sync_l1_stats(int sq);
+    void clear_all_ckpts();
+    std::pair<size_t, size_t> l1_stats() const;
     int seq_of(int sid) const { return multi_seq ? sid : 0; }
     std::vector<int>& cached_of(int sid) { return slot_cached_[seq_of(sid)]; }
     std::vector<PromptCheckpoint>& ckpts_of(int sid) { return slot_ckpts_[seq_of(sid)]; }

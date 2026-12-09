@@ -601,6 +601,37 @@ int main() try {
         check_cond("offload L2 bit-identical ids+logits", got.ids == ref.ids && got.logits == ref.logits);
     }
 
+    // Test 6: EngineOptions::weight_vram_mb overrides env & EngineOptions::ngram_preload=1 matches default
+    {
+        std::printf("Running Qwen4 EngineOptions (weight_vram_mb=0, ngram_preload=1) suite\n");
+        set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "999999");
+        set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+        set_env_var("QV_QWEN4_PREFILL_CHUNK", "64");
+
+        qv::EngineOptions opt_nopreload;
+        opt_nopreload.max_ctx = 64;
+        opt_nopreload.n_seq = 1;
+        opt_nopreload.mtp = true;
+        opt_nopreload.mtp_depth = 1;
+        opt_nopreload.weight_vram_mb = 0;
+        opt_nopreload.ngram_preload = 0;
+
+        auto eng_a = qv::make_cuda_engine(mf, opt_nopreload);
+        check_cond("EngineOptions weight_vram_mb=0 offloaded weights", eng_a->device_bytes_weights() < mf.bin_size);
+        eng_a->reset();
+        eng_a->prefill(prompt.data(), T, 0);
+        const auto gen_a = generate(*eng_a, T, 8);
+
+        qv::EngineOptions opt_preload = opt_nopreload;
+        opt_preload.ngram_preload = 1;
+        auto eng_b = qv::make_cuda_engine(mf, opt_preload);
+        eng_b->reset();
+        eng_b->prefill(prompt.data(), T, 0);
+        const auto gen_b = generate(*eng_b, T, 8);
+        check_cond("ngram_preload=1 matches ngram_preload=0 bit-identical ids+logits",
+                   gen_a.ids == gen_b.ids && gen_a.logits == gen_b.logits);
+    }
+
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
     return fails ? 1 : 0;
 } catch (const std::exception& e) {

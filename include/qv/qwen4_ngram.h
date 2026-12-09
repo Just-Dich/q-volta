@@ -48,9 +48,11 @@ struct Qwen4NgramRow {
 
 class Qwen4NgramTable {
 public:
-    explicit Qwen4NgramTable(const std::string& path);
+    explicit Qwen4NgramTable(const std::string& path, bool preload = false);
     Qwen4NgramIndex make_index() const;
     int row_width() const { return file_.cfg.ngram.row_width; }
+    bool preloaded() const { return preloaded_; }
+    void prefetch_rows(std::span<const int64_t> rows) const;
     Qwen4NgramRow row(int64_t id) const;
 
 private:
@@ -62,6 +64,7 @@ private:
     ModelFile file_;
     std::vector<Chunk> chunks_;
     std::string_view bytes_;
+    bool preloaded_ = false;
 };
 
 } // namespace qv

@@ -2,6 +2,7 @@
 // of llama.cpp 9d6f04f; flags that have no meaning for Q-Volta are parsed (so their arguments are consumed correctly), warned about
 // and ignored. The spelling table is generated from `llama-server --help` (tools/gen_llama_flags.py -> llama_flags.inc).
 #pragma once
+#include <cstdint>
 #include <set>
 #include <string>
 #include <vector>
@@ -24,6 +25,8 @@ struct Options {
     int ctx = 0;                       // 0 = default 4096
     int batch = 0, ubatch = 0, prefill_chunk = 0;
     int kv_mode = 0, kv4_kmode = 0;
+    int64_t weight_vram_mb = -1;  // --weight-vram-mb N: max VRAM MiB for Qwen4 weights (-1 = auto / env)
+    int ngram_preload = -1;       // --ngram-preload / --no-ngram-preload (-1 = unset / env)
     bool mtp = false;
     int mtp_depth = 1;
     int mtp_max_ctx = 65536;           // plain decode instead of MTP once the context exceeds this many tokens (0 = never switch); not applied under --mtp-grammar tool turns

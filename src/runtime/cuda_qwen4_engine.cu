@@ -10,6 +10,7 @@
 #include "../backends/cuda/qwen4/sparse_attention.h"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -197,7 +198,7 @@ public:
         if (!q.ple_layers.empty()) {
             auto path = std::filesystem::path(model.bin_path);
             path.replace_extension();
-            ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv");
+            ngrams_ = std::make_unique<Qwen4NgramTable>(path.string() + "-ngram.qv", ngram_preload_enabled());
             rows_.resize(ngrams_->make_index().head_count());
             if (rows_.size() * ngrams_->row_width() != size_t(q.ple_width)) {
                 throw std::runtime_error("Qwen4 model and n-gram sidecar widths differ");
@@ -734,7 +735,23 @@ private:
         if (count) check(cudaMemsetAsync(p, 0, count * sizeof(T), stream_.value));
     }
 
-    static size_t weight_vram_limit() {
+    bool ngram_preload_enabled() const {
+        if (opt_.ngram_preload >= 0) return opt_.ngram_preload != 0;
+        const char* setting = std::getenv("QV_QWEN4_NGRAM_PRELOAD");
+        if (!setting || !*setting) return false;
+        std::string v(setting);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return !(v == "0" || v == "false" || v == "off" || v == "no" || v == "disabled");
+    }
+
+    size_t weight_vram_limit() const {
+        if (opt_.weight_vram_mb >= 0) {
+            const uint64_t mib = static_cast<uint64_t>(opt_.weight_vram_mb);
+            if (mib > (std::numeric_limits<size_t>::max() >> 20)) {
+                throw std::runtime_error("weight_vram_mb overflows size_t");
+            }
+            return static_cast<size_t>(mib) << 20;
+        }
         const char* setting = std::getenv("QV_QWEN4_WEIGHT_VRAM_MIB");
         if (!setting) return std::numeric_limits<size_t>::max();
         const std::string_view value(setting);

@@ -164,6 +164,7 @@ void qwen4_ple(const Qwen4PleWeights& w, const Qwen4PleScratch& tmp,
         throw std::invalid_argument("invalid Qwen4 PLE dimensions or position");
     }
 
+    table.prefetch_rows(rows);
     bool staged = tmp.host_codes && tmp.host_meta && tmp.dev_codes && tmp.dev_meta && !rows.empty();
     int uniform_bits = 0, uniform_group = 0;
     size_t codes_stride = 0, meta_stride = 0;
@@ -242,6 +243,7 @@ void qwen4_ple_seq(LinearPrefill& lp, const Qwen4PleWeights& w,
         throw std::invalid_argument("invalid Qwen4 PLE seq dimensions");
     }
 
+    table.prefetch_rows(rows);
     bool uniform = tmp.host_codes && tmp.host_meta && tmp.dev_codes && tmp.dev_meta;
     int uniform_bits = 0, uniform_group = 0;
     size_t codes_stride = 0, meta_stride = 0;

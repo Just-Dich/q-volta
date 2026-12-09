@@ -2,8 +2,19 @@
 
 #include <algorithm>
 #include <bit>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
+#include <vector>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace qv {
 
@@ -67,7 +78,8 @@ void Qwen4NgramIndex::append(int32_t token, std::span<int64_t> rows) {
     }
 }
 
-Qwen4NgramTable::Qwen4NgramTable(const std::string& path) : file_(ModelFile::open(path)) {
+Qwen4NgramTable::Qwen4NgramTable(const std::string& path, bool preload)
+    : file_(ModelFile::open(path)), preloaded_(preload) {
     if (file_.cfg.arch != "qwen4_ngram") {
         throw std::runtime_error("expected a Qwen4 n-gram sidecar");
     }
@@ -108,10 +120,119 @@ Qwen4NgramTable::Qwen4NgramTable(const std::string& path) : file_(ModelFile::ope
         }
         chunks_.push_back({tensor.off_q, tensor.off_sm, codes_stride, metadata_stride, tensor.bits, tensor.group});
     }
+    if (preload) {
+        const auto t0 = std::chrono::steady_clock::now();
+        size_t total_read = 0;
+        std::vector<char> buf(4u << 20);
+#if !defined(_WIN32)
+        const int fd = ::open(file_.bin_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            throw std::runtime_error("cannot open Qwen4 n-gram sidecar for preload: " + file_.bin_path);
+        }
+#ifdef POSIX_FADV_SEQUENTIAL
+        (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+#endif
+        for (;;) {
+            const ssize_t n = ::read(fd, buf.data(), buf.size());
+            if (n > 0) {
+                total_read += size_t(n);
+            } else if (n == 0) {
+                break;
+            } else if (errno != EINTR) {
+                ::close(fd);
+                throw std::runtime_error("failed while preloading Qwen4 n-gram sidecar: " + file_.bin_path);
+            }
+        }
+        ::close(fd);
+#else
+        std::ifstream in(file_.bin_path, std::ios::binary);
+        if (!in) {
+            throw std::runtime_error("cannot open Qwen4 n-gram sidecar for preload: " + file_.bin_path);
+        }
+        while (in.read(buf.data(), static_cast<std::streamsize>(buf.size())) || in.gcount() > 0) {
+            total_read += static_cast<size_t>(in.gcount());
+        }
+        if (in.bad()) {
+            throw std::runtime_error("failed while preloading Qwen4 n-gram sidecar: " + file_.bin_path);
+        }
+#endif
+        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double mib = double(total_read) / (1024.0 * 1024.0);
+        const double rate = sec > 0.0 ? mib / sec : 0.0;
+        std::fprintf(stderr, "Qwen4 n-gram preloaded: %.1f MiB in %.2fs (%.1f MiB/s)\n", mib, sec, rate);
+    }
+
     // Reuse ModelFile's read-only mapping and lifetime management.
     constexpr auto mapping = "qwen4_ngram_file";
     file_.blobs.insert_or_assign(mapping, BlobInfo{0, file_.bin_size});
     bytes_ = file_.blob(mapping);
+#if !defined(_WIN32)
+    if (!preload && !bytes_.empty()) {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        if (ps > 0) {
+            const uintptr_t page = static_cast<uintptr_t>(ps);
+            const uintptr_t lo = reinterpret_cast<uintptr_t>(bytes_.data()) & ~(page - 1);
+            const uintptr_t hi = (reinterpret_cast<uintptr_t>(bytes_.data() + bytes_.size()) + page - 1) & ~(page - 1);
+            if (hi > lo) {
+                (void)::madvise(reinterpret_cast<void*>(lo), size_t(hi - lo), MADV_RANDOM);
+            }
+        }
+    }
+#endif
+}
+
+void Qwen4NgramTable::prefetch_rows(std::span<const int64_t> rows) const {
+    if (preloaded_ || rows.empty() || bytes_.empty()) {
+        return;
+    }
+#if !defined(_WIN32)
+    const long ps = ::sysconf(_SC_PAGESIZE);
+    if (ps <= 0) {
+        return;
+    }
+    const uintptr_t page = static_cast<uintptr_t>(ps);
+    const uintptr_t map_lo = reinterpret_cast<uintptr_t>(bytes_.data()) & ~(page - 1);
+    const uintptr_t map_hi = (reinterpret_cast<uintptr_t>(bytes_.data() + bytes_.size()) + page - 1) & ~(page - 1);
+
+    std::vector<uintptr_t> pages;
+    pages.reserve(rows.size() * 2);
+    auto add_range = [&](std::string_view sv) {
+        if (sv.empty()) {
+            return;
+        }
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(sv.data());
+        const uintptr_t lo = std::max(map_lo, addr & ~(page - 1));
+        const uintptr_t hi = std::min(map_hi, (addr + sv.size() + page - 1) & ~(page - 1));
+        for (uintptr_t p = lo; p < hi; p += page) {
+            pages.push_back(p);
+        }
+    };
+
+    for (const int64_t id : rows) {
+        const auto r = row(id);
+        add_range(r.codes);
+        add_range(r.scale_min);
+    }
+    if (pages.empty()) {
+        return;
+    }
+    std::sort(pages.begin(), pages.end());
+    pages.erase(std::unique(pages.begin(), pages.end()), pages.end());
+
+    size_t idx = 0;
+    while (idx < pages.size()) {
+        const uintptr_t run_start = pages[idx];
+        uintptr_t run_end = run_start + page;
+        ++idx;
+        while (idx < pages.size() && pages[idx] == run_end) {
+            run_end += page;
+            ++idx;
+        }
+        (void)::madvise(reinterpret_cast<void*>(run_start), size_t(run_end - run_start), MADV_WILLNEED);
+    }
+#else
+    (void)rows;
+#endif
 }
 
 Qwen4NgramIndex Qwen4NgramTable::make_index() const {

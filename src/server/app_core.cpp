@@ -65,7 +65,36 @@ void App::set_sequences(bool multi) {
     slot_cached_.assign(multi_seq ? n_slots : 1, std::vector<int>());
     slot_ckpts_.assign(multi_seq ? n_slots : 1, {});
     slot_cacheable_.assign(multi_seq ? n_slots : 1, 0);
+    clear_all_ckpts();
+}
+
+void App::sync_l1_stats(int sq) {
+    size_t bytes = 0, cnt = 0;
+    if (sq >= 0 && (size_t)sq < slot_ckpts_.size()) {
+        for (const auto& pt : slot_ckpts_[sq]) bytes += pt.bytes();
+        cnt = slot_ckpts_[sq].size();
+    }
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    if (sq >= 0 && (size_t)sq < slot_l1_bytes_.size()) {
+        slot_l1_bytes_[sq] = bytes;
+        slot_l1_count_[sq] = cnt;
+    }
+}
+
+void App::clear_all_ckpts() {
+    for (auto& v : slot_ckpts_) v.clear();
     parked_pool_.clear();
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    slot_l1_bytes_.assign(slot_ckpts_.size(), 0);
+    slot_l1_count_.assign(slot_ckpts_.size(), 0);
+}
+
+std::pair<size_t, size_t> App::l1_stats() const {
+    std::lock_guard<std::mutex> lk(l1_stat_mu_);
+    size_t bytes = 0, cnt = 0;
+    for (size_t b : slot_l1_bytes_) bytes += b;
+    for (size_t c : slot_l1_count_) cnt += c;
+    return {bytes, cnt};
 }
 
 Value App::model_json() const {
@@ -390,6 +419,7 @@ void App::handle_slot_action(const http::Request& req, http::Conn& c, int id) {
         { EngTurn tn(*this, id); eng->reset(); }
         cached_.clear();
         ckpts_of(id).clear();
+        sync_l1_stats(seq_of(id));
         slot_cacheable_[seq_of(id)] = 0;
         if (!multi_seq) parked_pool_.clear();
         r.set("n_erased", n);
@@ -425,6 +455,7 @@ void App::handle_slot_action(const http::Request& req, http::Conn& c, int id) {
         { EngTurn tn(*this, id); eng->reset(); }
         cached_.clear();
         ckpts_of(id).clear();
+        sync_l1_stats(seq_of(id));
         for (size_t off = 0; off < toks.size(); off += chunk) {
             int k = (int)std::min<size_t>(chunk, toks.size() - off);
             { EngTurn tn(*this, id); eng->prefill(toks.data() + off, k, (int)off); }
@@ -677,9 +708,8 @@ void App::ensure_engine() {
     eng = reload_engine();
     eng->sync();
     for (auto& c : slot_cached_) c.clear();
-    for (auto& v : slot_ckpts_) v.clear();
     for (auto& b : slot_cacheable_) b = 0;
-    parked_pool_.clear();
+    clear_all_ckpts();
     sleeping = false;
     std::fprintf(stderr, "[qv_server] model reloaded in %.1fs\n", std::chrono::duration<double>(Clock::now() - t0).count());
 }
@@ -705,9 +735,8 @@ void App::start_sleep_watcher() {
                     std::fprintf(stderr, "[qv_server] server is entering sleeping state (idle for %d s): model unloaded\n", o.sleep_idle_seconds);
                     eng.reset();
                     for (auto& c : slot_cached_) c.clear();
-                    for (auto& v : slot_ckpts_) v.clear();
                     for (auto& b : slot_cacheable_) b = 0;
-                    parked_pool_.clear();
+                    clear_all_ckpts();
                     sleeping = true;
                 }
             }
@@ -742,9 +771,8 @@ void App::unload_model() {
         matchers_.clear();
     }
     for (auto& c : slot_cached_) c.clear();
-    for (auto& v : slot_ckpts_) v.clear();
     for (auto& b : slot_cacheable_) b = 0;
-    parked_pool_.clear();
+    clear_all_ckpts();
     tok = Tokenizer();
     model_id.clear();
     model_template.clear();
@@ -893,6 +921,8 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         eo.n_seq = multi_seq ? n_slots : 1;
         eo.kv_mode = o.kv_mode;
         eo.kv4_kmode = o.kv4_kmode;
+        eo.weight_vram_mb = o.weight_vram_mb;
+        eo.ngram_preload = o.ngram_preload;
         eo.mtp = o.mtp;
         eo.mtp_file = o.mtp_file;
         eo.mtp_depth = o.mtp_depth;

@@ -23,6 +23,8 @@ struct EngineOptions {
     int mtp_depth = 1;         // CUDA backend: drafts per verify cycle (1..3); verify processes depth+1 tokens
     int kv_mode = 0;           // CUDA backend KV cache: 0 = fp32 (default), 1 = int4 (64-token blocks + fp16 window, attention/kv4.h), 2 = fp16
     int kv4_kmode = 0;         // int4 K quantization: 0 = per-channel (KIVI), 1 = per-token groups of 64 channels
+    int64_t weight_vram_mb = -1;  // Qwen4 CUDA: max VRAM MiB for weights (-1 = unset / env QV_QWEN4_WEIGHT_VRAM_MIB)
+    int ngram_preload = -1;       // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_PRELOAD, 0 = off, 1 = sequential page-cache warmup (no MADV_RANDOM/MADV_WILLNEED)
     // CUDA backend, eval only: if set, prefill() computes the logits of EVERY row and calls this with (position, vocab logits)
     std::function<void(int, const float*)> row_logits;
     bool dump_hidden = false;  // record residual stream after embed + each layer (debug / golden tests)

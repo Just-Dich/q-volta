@@ -42,6 +42,7 @@ void print_help() {
         "  --grammar, --json-schema, -to/--timeout, --cors-*, --api-prefix, --log-disable, -v\n\n"
         "Q-Volta flags:\n"
         "  --backend cuda|cpu|auto|mock   --kv fp32|fp16|int4   --mtp / --mtp-depth N / --mtp-max-ctx N (plain decode past N tokens, default 65536, 0 = never) / --mtp-file PATH (Inkling)   --prefill-chunk N   --tokenizer PATH\n"
+        "  --weight-vram-mb N (auto|unlimited|all or MiB for Qwen4 weights)   --ngram-preload / --no-ngram-preload (Qwen4 n-gram RAM warmup)\n"
         "  --max-queue N (503 beyond N waiting requests; default unbounded like llama-server)\n"
         "  mock backend (tests): --mock-text TEXT --mock-loop --mock-delay-us N (env QV_MOCK_LOAD_MS delays loading)\n");
 }

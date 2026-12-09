@@ -1,7 +1,90 @@
 #include "qv/qwen4_ngram.h"
 
 #include <array>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+bool test_table_preload_and_prefetch() {
+    const std::filesystem::path tmp =
+        std::filesystem::temp_directory_path() / "qv_test_qwen4_ngram.qv";
+    std::error_code ec;
+    std::filesystem::remove(tmp, ec);
+
+    const std::string json =
+        "{\"format\":\"qvolta-v1\","
+        "\"config\":{"
+        "\"arch\":\"qwen4_ngram\","
+        "\"hidden_size\":1,\"num_hidden_layers\":1,\"vocab_size\":1,"
+        "\"num_attention_heads\":1,\"num_key_value_heads\":1,\"head_dim\":64,"
+        "\"rms_norm_eps\":1e-6,\"eos_token_id\":248044,"
+        "\"ngram\":{\"multipliers\":[\"9223372036854775783\",\"433494437\",\"-3266489917\"],"
+        "\"head_sizes\":[2,2],\"head_offsets\":[0,2],\"row_starts\":[0],\"total_rows\":4,\"row_width\":64}"
+        "},"
+        "\"tensors\":{\"ngram.0\":{\"kind\":\"q\",\"bits\":4,\"group\":64,\"shape\":[4,64],"
+        "\"off_q\":0,\"nbytes_q\":128,\"off_sm\":128,\"nbytes_sm\":16}}}";
+
+    const uint64_t jl = json.size();
+    const uint64_t doff = ((24 + jl + 4095) / 4096) * 4096;
+    std::vector<uint8_t> data(144);
+    for (size_t i = 0; i < data.size(); ++i) data[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFFu);
+
+    {
+        std::ofstream f(tmp, std::ios::binary);
+        if (!f) {
+            std::cerr << "failed to create temp ngram file\n";
+            return false;
+        }
+        const char magic[8] = {'Q', 'V', 'O', 'L', 'T', 'A', '1', '\0'};
+        f.write(magic, 8);
+        f.write(reinterpret_cast<const char*>(&jl), 8);
+        f.write(reinterpret_cast<const char*>(&doff), 8);
+        f.write(json.data(), static_cast<std::streamsize>(jl));
+        std::vector<char> pad(static_cast<size_t>(doff - 24 - jl), 0);
+        if (!pad.empty()) f.write(pad.data(), static_cast<std::streamsize>(pad.size()));
+        f.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
+    }
+
+    bool ok = true;
+    try {
+        qv::Qwen4NgramTable t_lazy(tmp.string(), false);
+        qv::Qwen4NgramTable t_preload(tmp.string(), true);
+        if (t_lazy.preloaded() || !t_preload.preloaded()) {
+            std::cerr << "preloaded() flag mismatch\n";
+            ok = false;
+        }
+        const std::array<int64_t, 4> rows{3, 0, 2, 1};
+        t_lazy.prefetch_rows(rows);
+        t_preload.prefetch_rows(rows);
+
+        for (int64_t r = 0; r < 4; ++r) {
+            const auto a = t_lazy.row(r);
+            const auto b = t_preload.row(r);
+            if (a.codes.size() != 32 || a.scale_min.size() != 4 ||
+                a.codes != b.codes || a.scale_min != b.scale_min ||
+                std::memcmp(a.codes.data(), data.data() + size_t(r) * 32, 32) != 0 ||
+                std::memcmp(a.scale_min.data(), data.data() + 128 + size_t(r) * 4, 4) != 0) {
+                std::cerr << "ngram table row mismatch at " << r << '\n';
+                ok = false;
+                break;
+            }
+        }
+    } catch (const std::exception& e) {
+        std::cerr << "ngram table exception: " << e.what() << '\n';
+        ok = false;
+    }
+
+    std::filesystem::remove(tmp, ec);
+    return ok;
+}
+
+}  // namespace
 
 int main() {
     constexpr int32_t eos = 248044;
@@ -56,4 +139,8 @@ int main() {
         std::cerr << "restore accepted invalid state size\n";
         return 1;
     }
+    if (!test_table_preload_and_prefetch()) {
+        return 1;
+    }
+    return 0;
 }

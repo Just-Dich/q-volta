@@ -886,7 +886,14 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             if (best_pre_ci >= 0) est += ckpts_[best_pre_ci].bytes();
             if (exact_end_ci >= 0) est += ckpts_[exact_end_ci].bytes();
             else est += cached_.size() * sizeof(int) + eng->checkpoint_bytes();
-            if (!parked_pool_.reserve_for(est, o.checkpoint_slots, max_ram_bytes)) return;
+            if (!parked_pool_.reserve_for(est, o.checkpoint_slots, max_ram_bytes)) {
+                if (o.verbosity >= 3 && !o.log_disable) {
+                    std::fprintf(stderr,
+                                 "[qv_server] slot %d skipped L2 checkpoint: need=%.1f MB (slots=%d, limit=%d MB)\n",
+                                 sid, est / (1024.0 * 1024.0), o.checkpoint_slots, o.checkpoint_ram_mb);
+                }
+                return;
+            }
 
             auto tp_park0 = now();
             ParkedSlot ps;
@@ -908,9 +915,9 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             if (parked_pool_.insert(std::move(ps), o.checkpoint_slots, max_ram_bytes) &&
                 o.verbosity >= 3 && !o.log_disable) {
                 std::fprintf(stderr,
-                             "[qv_server] slot %d parked L2 checkpoint: tokens=%d points=%zu (%.1f MB, %.0fms, pool=%zu/%d %.1f MB)\n",
+                             "[qv_server] slot %d parked L2 checkpoint: tokens=%d points=%zu (%.1f MB, %.0fms, pool=%zu/%d %.1f/%d MB)\n",
                              sid, ps_toks, n_pts, ps_bytes / (1024.0 * 1024.0), ms(tp_park0, now()),
-                             parked_pool_.size(), o.checkpoint_slots, parked_pool_.total_bytes() / (1024.0 * 1024.0));
+                             parked_pool_.size(), o.checkpoint_slots, parked_pool_.total_bytes() / (1024.0 * 1024.0), o.checkpoint_ram_mb);
             }
         };
 
@@ -954,9 +961,12 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     if (ckpts_.size() > max_ckpts) {
                         ckpts_.erase(ckpts_.begin(), ckpts_.end() - (std::ptrdiff_t)max_ckpts);
                     }
+                    sync_l1_stats(sq);
                     if (o.verbosity >= 3 && !o.log_disable) {
-                        std::fprintf(stderr, "[qv_server] slot %d restored L2 checkpoint: cached=%zu/%d (%.1f MB, %.0fms)\n",
-                                     sid, start, N, l2_bytes / (1024.0 * 1024.0), ms(tp_rest0, now()));
+                        std::fprintf(stderr,
+                                     "[qv_server] slot %d restored L2 checkpoint: cached=%zu/%d (%.1f MB, %.0fms, pool=%zu/%d %.1f/%d MB)\n",
+                                     sid, start, N, l2_bytes / (1024.0 * 1024.0), ms(tp_rest0, now()),
+                                     parked_pool_.size(), o.checkpoint_slots, parked_pool_.total_bytes() / (1024.0 * 1024.0), o.checkpoint_ram_mb);
                     }
                 }
             } else if (best_l1_ci >= 0) {
@@ -969,6 +979,13 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                         std::remove_if(ckpts_.begin(), ckpts_.end(),
                                        [&](const PromptCheckpoint& c) { return c.tokens.size() > start; }),
                         ckpts_.end());
+                    sync_l1_stats(sq);
+                    if (o.verbosity >= 3 && !o.log_disable) {
+                        const auto [l1_bytes, l1_cnt] = l1_stats();
+                        std::fprintf(stderr,
+                                     "[qv_server] slot %d restored L1 checkpoint: cached=%zu/%d (L1=%.1f MB, %zu pts)\n",
+                                     sid, start, N, l1_bytes / (1024.0 * 1024.0), l1_cnt);
+                    }
                 }
             }
         }
@@ -977,6 +994,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             { EngOp op(*this, sid); eng->reset(); }
             cached_.clear();
             ckpts_.clear();
+            sync_l1_stats(sq);
         }
         if (start == 0) slot_cacheable_[sq] = (t.cache_prompt && t.images.empty()) ? 1 : 0;
         else if (!t.images.empty()) slot_cacheable_[sq] = 0;
@@ -1030,8 +1048,17 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 bool saved = false;
                 { EngOp op(*this, sid); saved = eng->save_checkpoint(ck.blob); }
                 if (saved) {
+                    const size_t ck_toks = ck.tokens.size();
+                    const size_t ck_bytes = ck.bytes();
                     if (ckpts_.size() >= max_ckpts) ckpts_.back() = std::move(ck);
                     else ckpts_.push_back(std::move(ck));
+                    sync_l1_stats(sq);
+                    if (o.verbosity >= 3 && !o.log_disable) {
+                        const auto [l1_bytes, l1_cnt] = l1_stats();
+                        std::fprintf(stderr,
+                                     "[qv_server] slot %d saved L1 checkpoint: tokens=%zu (%.1f MB, L1=%.1f MB, %zu pts)\n",
+                                     sid, ck_toks, ck_bytes / (1024.0 * 1024.0), l1_bytes / (1024.0 * 1024.0), l1_cnt);
+                    }
                 }
                 ckpt_done = true;
             }
@@ -1366,6 +1393,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
         { EngOp op(*this, sid); eng->reset(); }
         cached_.clear();
         ckpts_of(sid).clear();
+        sync_l1_stats(seq_of(sid));
         slot_cacheable_[seq_of(sid)] = 0;
         std::fprintf(stderr, "[qv_server] engine error: %s\n", e.what());
         throw_error(500, std::string("engine error: ") + e.what());
@@ -1384,9 +1412,22 @@ done:
         m_.b_prompt_tokens += r.n_prompt_eval; m_.b_prompt_s += r.prompt_ms / 1e3; m_.b_pred_tokens += r.n_decoded; m_.b_pred_s += r.predicted_ms / 1e3;
         m_.b_busy_sum += busy_sum; m_.b_decode += r.n_decoded;
     }
-    if (o.verbosity >= 3 && !o.log_disable)
-        std::fprintf(stderr, "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d stop=%s%s prompt=%.0fms gen=%.0fms (%.2f tok/s)\n", sid, N, r.n_cache, r.n_decoded,
-                     r.stop_type.c_str(), r.aborted ? " (client aborted)" : "", r.prompt_ms, r.predicted_ms, r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0);
+    if (o.verbosity >= 3 && !o.log_disable) {
+        const auto [l1_bytes, l1_cnt] = l1_stats();
+        const size_t l2_bytes = parked_pool_.total_bytes();
+        const size_t l2_cnt = parked_pool_.size();
+        if (l1_cnt > 0 || l2_cnt > 0 || (eng && (eng->has_checkpoint() || eng->has_kv_checkpoint()))) {
+            std::fprintf(stderr,
+                         "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d stop=%s%s prompt=%.0fms gen=%.0fms (%.2f tok/s) ckpt=L1:%.1fMB(%zu) L2:%.1f/%dMB(%zu/%d)\n",
+                         sid, N, r.n_cache, r.n_decoded, r.stop_type.c_str(), r.aborted ? " (client aborted)" : "",
+                         r.prompt_ms, r.predicted_ms, r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0,
+                         l1_bytes / (1024.0 * 1024.0), l1_cnt,
+                         l2_bytes / (1024.0 * 1024.0), o.checkpoint_ram_mb, l2_cnt, o.checkpoint_slots);
+        } else {
+            std::fprintf(stderr, "[qv_server] slot %d task done: prompt=%d cached=%d gen=%d stop=%s%s prompt=%.0fms gen=%.0fms (%.2f tok/s)\n", sid, N, r.n_cache, r.n_decoded,
+                         r.stop_type.c_str(), r.aborted ? " (client aborted)" : "", r.prompt_ms, r.predicted_ms, r.predicted_ms > 0 ? 1e3 * r.n_decoded / r.predicted_ms : 0.0);
+        }
+    }
     if (const char* lg = std::getenv("QV_LOG_GEN")) {  // debug: dump the tail of the prompt and the head of the generation
         const size_t nmax = (size_t)std::max(1, std::atoi(lg));
         std::string out = r.content.substr(0, nmax);

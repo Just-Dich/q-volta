@@ -2,6 +2,7 @@
 
 #include "core/json_doc.h"
 
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -38,6 +39,8 @@ const OwnFlag kOwn[] = {
     {"--mock-loop", "mock-loop", 0}, {"--vision-file", "vision-file", 1}, {"--allow-remote-images", "allow-remote-images", 0}, {"--image-root", "image-root", 1},
     {"--image-max-side", "image-max-side", 1}, {"--image-token", "image-token", 1}, {"--mlock", "mlock", 0}, {"--no-mlock", "no-mlock", 0}, {"--mmap", "mmap", 0}, {"--no-mmap", "no-mmap", 0}, {"--mock-delay-us", "mock-delay-us", 1},
     {"--checkpoint-slots", "checkpoint-slots", 1}, {"--checkpoint-ram-mb", "checkpoint-ram-mb", 1}, {"--checkpoint-min-tokens", "checkpoint-min-tokens", 1}, {"--checkpoint-align", "checkpoint-align", 1},
+    {"--weight-vram-mb", "weight-vram-mb", 1}, {"--weight-vram-mib", "weight-vram-mb", 1},
+    {"--ngram-preload", "ngram-preload", 0}, {"--no-ngram-preload", "no-ngram-preload", 0},
 };
 
 bool truthy(const std::string& v) { return v == "1" || v == "on" || v == "enabled" || v == "true" || v == "yes"; }
@@ -100,6 +103,7 @@ const std::set<std::string>& handled() {
         "slot-save-path", "special", "cors-origins", "cors-methods", "cors-headers", "cors-credentials", "api-prefix", "min-keep", "grammar", "grammar-file", "json-schema", "json-schema-file", "help", "version",
         "backend", "kv", "kv4-kmode", "mtp", "no-mtp", "mtp-grammar", "no-mtp-grammar", "mtp-depth", "mtp-max-ctx", "mtp-file", "prefill-chunk", "tokenizer", "no-embedded-defaults", "max-queue", "mock-text", "mock-loop", "mock-delay-us",
         "checkpoint-slots", "checkpoint-ram-mb", "checkpoint-min-tokens", "checkpoint-align",
+        "weight-vram-mb", "ngram-preload", "no-ngram-preload",
         "reasoning-preserve", "context-shift", "warmup", "flash-attn", "mlock", "mmap", "no-mmap", "perf", "escape", "verbosity", "log-colors", "log-timestamps",
         "log-prefix", "kv-unified", "cache-idle-slots", "lora", "lora-scaled", "ssl-key-file", "ssl-cert-file", "hf-repo", "model-url", "docker-repo",
         "hf-file", "hf-token", "offline", "no-mlock", "vision-file", "allow-remote-images", "image-root", "image-max-side", "image-token",
@@ -235,6 +239,20 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     else if (c == "checkpoint-ram-mb") o.checkpoint_ram_mb = std::max(0, to_int(val, flag));
     else if (c == "checkpoint-align") o.checkpoint_align = to_int(val, flag);
     else if (c == "checkpoint-min-tokens") o.checkpoint_min_tokens = std::max(0, to_int(val, flag));
+    else if (c == "weight-vram-mb") {
+        std::string l = val;
+        for (char& ch : l) ch = (char)std::tolower((unsigned char)ch);
+        if (l == "auto" || l == "unlimited" || l == "all") o.weight_vram_mb = -1;
+        else {
+            try {
+                size_t p = 0;
+                long long v = std::stoll(val, &p);
+                if (p != val.size() || v < 0) throw 1;
+                o.weight_vram_mb = (int64_t)v;
+            } catch (...) { fail("invalid value '" + val + "' for " + flag); }
+        }
+    } else if (c == "ngram-preload") o.ngram_preload = 1;
+    else if (c == "no-ngram-preload") o.ngram_preload = 0;
     else if (c == "lora" || c == "lora-scaled") fail("LoRA adapters are not applied at runtime by qv_server: merge the adapter at conversion time (tools/convert.py --lora DIR); refusing to start with " + flag);
     else if (c == "ssl-key-file" || c == "ssl-cert-file") fail("the server is built without SSL support (" + flag + ")");
     else if (c == "hf-repo" || c == "model-url" || c == "docker-repo") fail(flag + ": downloading models is not supported; pass a local Q-Volta model with -m");
