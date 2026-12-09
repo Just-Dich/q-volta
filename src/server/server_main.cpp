@@ -41,7 +41,7 @@ void print_help() {
         "  --frequency-penalty, --mirostat, --xtc-*, --dry-*, --dynatemp-*, -s/--seed, --samplers, --ignore-eos, -l/--logit-bias,\n"
         "  --grammar, --json-schema, -to/--timeout, --cors-*, --api-prefix, --log-disable, -v\n\n"
         "Q-Volta flags:\n"
-        "  --backend cuda|cpu|auto|mock   --kv fp32|fp16|int4   --mtp / --mtp-depth N / --mtp-max-ctx N (plain decode past N tokens, default 65536, 0 = never) / --mtp-file PATH (Inkling)   --prefill-chunk N   --tokenizer PATH\n"
+        "  --backend cuda|cpu|auto|mock   --kv fp32|fp16|int8|int8_4|int4   --mtp / --mtp-depth N / --mtp-max-ctx N (plain decode past N tokens, default 65536, 0 = never) / --mtp-file PATH (Inkling)   --prefill-chunk N   --tokenizer PATH\n"
         "  --weight-vram-mb N (auto|unlimited|all or MiB for Qwen4 weights)   --ngram-preload [on|off|auto] / --no-ngram-preload (default auto: RAM warmup when MemAvailable >= size + 1 GiB)\n"
         "  --ngram-mlock / --no-ngram-mlock (lock preloaded Qwen4 n-gram pages, default on)   --checkpoint-mlock / --no-checkpoint-mlock (lock L1/L2 checkpoints, default on)\n"
         "  --max-queue N (503 beyond N waiting requests; default unbounded like llama-server)\n"

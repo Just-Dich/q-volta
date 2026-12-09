@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -659,6 +660,128 @@ int main() try {
         check_cond("QV_QWEN4_NGRAM_PRELOAD=auto matches bit-identical ids+logits",
                    gen_a.ids == gen_e.ids && gen_a.logits == gen_e.logits);
         set_env_var("QV_QWEN4_NGRAM_PRELOAD", "");
+    }
+
+    // Test 7: Qwen4 KV cache quantization suite (fp16 vs int8, int8_4, int4)
+    {
+        std::printf("Running Qwen4 KV quantization suite (fp16, int8, int8_4, int4, mtp=1)\n");
+        set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "");
+
+        auto run_ref_fp16 = [&]() {
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "0");
+            set_env_var("QV_QWEN4_PREFILL_CHUNK", "");
+            qv::EngineOptions o;
+            o.max_ctx = 64;
+            o.n_seq = 1;
+            o.mtp = true;
+            o.mtp_depth = 1;
+            o.kv_mode = 2; // fp16
+            auto eng = qv::make_cuda_engine(mf, o);
+            eng->reset();
+            eng->prefill(prompt.data(), T, 0);
+            std::vector<float> logits;
+            eng->logits(logits);
+            return std::pair<std::vector<float>, size_t>{std::move(logits), eng->kv_checkpoint_bytes(T)};
+        };
+        const auto [ref_fp16_logits, fp16_kv_bytes] = run_ref_fp16();
+
+        struct KvCase {
+            const char* name;
+            int mode;
+            double max_vs_fp16;
+        };
+        const std::array<KvCase, 3> cases{{
+            {"int8", 3, 3e-2},
+            {"int8_4", 4, 1.2e-1},
+            {"int4", 1, 2.0e-1},
+        }};
+
+        std::array<size_t, 3> kv_bytes{};
+        std::array<double, 3> vs_fp16_err{};
+        std::vector<uint8_t> saved_int8_kv;
+
+        for (size_t idx = 0; idx < cases.size(); ++idx) {
+            const auto& kc = cases[idx];
+            qv::EngineOptions o;
+            o.max_ctx = 64;
+            o.n_seq = 1;
+            o.mtp = true;
+            o.mtp_depth = 1;
+            o.kv_mode = kc.mode;
+
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "0");
+            set_env_var("QV_QWEN4_PREFILL_CHUNK", "");
+            auto single_eng = qv::make_cuda_engine(mf, o);
+            single_eng->reset();
+            single_eng->prefill(prompt.data(), T, 0);
+            std::vector<float> single_logits;
+            single_eng->logits(single_logits);
+
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+            set_env_var("QV_QWEN4_PREFILL_CHUNK", "8");
+            auto batch_eng = qv::make_cuda_engine(mf, o);
+            batch_eng->reset();
+            batch_eng->prefill(prompt.data(), T, 0);
+            std::vector<float> batch_logits;
+            batch_eng->logits(batch_logits);
+
+            const double batch_vs_single = rel_err(batch_logits, single_logits);
+            const double vs_fp16 = rel_err(single_logits, ref_fp16_logits);
+            kv_bytes[idx] = batch_eng->kv_checkpoint_bytes(T);
+            vs_fp16_err[idx] = vs_fp16;
+            std::printf("    kv=%-6s kv_bytes=%zu batch_vs_single=%.3e vs_fp16=%.3e\n",
+                        kc.name, kv_bytes[idx], batch_vs_single, vs_fp16);
+
+            std::string label_b = std::string("kv=") + kc.name + " batched vs single <= 2e-2";
+            check_cond(label_b.c_str(), batch_vs_single <= 2e-2 && argmax_host(batch_logits) == argmax_host(single_logits));
+            std::string label_q = std::string("kv=") + kc.name + " vs fp16 relerr bound";
+            check_cond(label_q.c_str(), vs_fp16 <= kc.max_vs_fp16);
+
+            // L1 & L2 bit-identical resume under quantized KV
+            batch_eng->reset();
+            batch_eng->prefill(prompt.data(), split, 0);
+            std::vector<uint8_t> ck1;
+            check_cond((std::string("kv=") + kc.name + " L1 save").c_str(), batch_eng->save_checkpoint(ck1));
+            batch_eng->prefill(prompt.data() + split, T - split, split);
+            std::vector<uint8_t> kv2, ck2;
+            check_cond((std::string("kv=") + kc.name + " L2 save").c_str(),
+                       batch_eng->save_kv_prefix(kv2, T) && batch_eng->save_checkpoint(ck2));
+            if (kc.mode == 3) saved_int8_kv = kv2;
+            const auto uninterrupted = generate(*batch_eng, T, 8);
+
+            check_cond((std::string("kv=") + kc.name + " L1 restore").c_str(), batch_eng->restore_checkpoint(ck1));
+            batch_eng->prefill(prompt.data() + split, T - split, split);
+            const auto l1_res = generate(*batch_eng, T, 8);
+            check_cond((std::string("kv=") + kc.name + " L1 bit-identical").c_str(),
+                       l1_res.ids == uninterrupted.ids && l1_res.logits == uninterrupted.logits);
+
+            batch_eng->reset();
+            batch_eng->prefill(other.data(), int(other.size()), 0);
+            (void)generate(*batch_eng, int(other.size()), 4);
+            check_cond((std::string("kv=") + kc.name + " L2 restore").c_str(),
+                       batch_eng->restore_kv_prefix(kv2) && batch_eng->restore_checkpoint(ck2));
+            const auto l2_res = generate(*batch_eng, T, 8);
+            check_cond((std::string("kv=") + kc.name + " L2 bit-identical").c_str(),
+                       l2_res.ids == uninterrupted.ids && l2_res.logits == uninterrupted.logits);
+        }
+
+        check_cond("kv size: int4 < int8_4 < int8 < fp16",
+                   kv_bytes[2] < kv_bytes[1] && kv_bytes[1] < kv_bytes[0] && kv_bytes[0] < fp16_kv_bytes);
+        check_cond("kv err: int8 < int4", vs_fp16_err[0] < vs_fp16_err[2]);
+
+        // Cross-format L2 restore must fail safely
+        qv::EngineOptions o_int84;
+        o_int84.max_ctx = 64;
+        o_int84.n_seq = 1;
+        o_int84.mtp = true;
+        o_int84.kv_mode = 4;
+        auto eng_int84 = qv::make_cuda_engine(mf, o_int84);
+        check_cond("cross-format L2 restore (int8 -> int8_4) rejected", !eng_int84->restore_kv_prefix(saved_int8_kv));
+
+        qv::EngineOptions o_fp16 = o_int84;
+        o_fp16.kv_mode = 2;
+        auto eng_fp16 = qv::make_cuda_engine(mf, o_fp16);
+        check_cond("cross-format L2 restore (int8 -> fp16) rejected", !eng_fp16->restore_kv_prefix(saved_int8_kv));
     }
 
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);

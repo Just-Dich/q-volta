@@ -21,12 +21,29 @@ struct Qwen4SparseWeights {
     const float* index_k_scale;
 };
 
+enum class Qwen4KvFmt : int32_t {
+    Fp16 = 0,  // native __half, 2.0 B/elem
+    Int8 = 1,  // asymmetric uint8 [0..255] + half2(scale, min) per 32 channels, 1.125 B/elem
+    Int4 = 2,  // asymmetric uint4 [0..15]  + half2(scale, min) per 32 channels, 0.625 B/elem
+};
+
+inline size_t qwen4_kv_row_bytes(int kv_width, Qwen4KvFmt fmt) {
+    switch (fmt) {
+        case Qwen4KvFmt::Fp16: return size_t(kv_width) * sizeof(__half);
+        case Qwen4KvFmt::Int8: return size_t(kv_width) + size_t(kv_width / 32) * sizeof(__half2);
+        case Qwen4KvFmt::Int4: return size_t(kv_width / 2) + size_t(kv_width / 32) * sizeof(__half2);
+    }
+    return size_t(kv_width) * sizeof(__half);
+}
+
 struct Qwen4SparseState {
-    __half* k;            // [capacity, kv_heads, head_dim]
-    __half* v;            // [capacity, kv_heads, head_dim]
-    float* index_keys;    // [capacity / group, index_dim]
-    float* index_sum;     // [index_dim], overwritten at each group start
+    uint8_t* k;            // [capacity, qwen4_kv_row_bytes(kv_heads * head_dim, k_fmt)]
+    uint8_t* v;            // [capacity, qwen4_kv_row_bytes(kv_heads * head_dim, v_fmt)]
+    float* index_keys;     // [capacity / group, index_dim]
+    float* index_sum;      // [index_dim], overwritten at each group start
     int capacity;
+    Qwen4KvFmt k_fmt = Qwen4KvFmt::Fp16;
+    Qwen4KvFmt v_fmt = Qwen4KvFmt::Fp16;
 };
 
 struct Qwen4SparseScratch {

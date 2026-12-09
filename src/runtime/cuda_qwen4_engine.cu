@@ -147,8 +147,8 @@ __global__ void scatter_add_mtp_stream(const float* stream_in, const float* emb_
 }
 
 struct SparseHostView {
-    __half* k = nullptr;
-    __half* v = nullptr;
+    uint8_t* k = nullptr;
+    uint8_t* v = nullptr;
     float* index_keys = nullptr;
 };
 
@@ -200,6 +200,31 @@ public:
             throw std::runtime_error("unsupported Qwen4 model dimensions");
         }
 
+        switch (opt_.kv_mode) {
+            case 0:  // fp32 (default in EngineOptions; Qwen4 native KV is fp16)
+            case 2:
+                k_fmt_ = Qwen4KvFmt::Fp16;
+                v_fmt_ = Qwen4KvFmt::Fp16;
+                break;
+            case 1:
+                k_fmt_ = Qwen4KvFmt::Int4;
+                v_fmt_ = Qwen4KvFmt::Int4;
+                break;
+            case 3:
+                k_fmt_ = Qwen4KvFmt::Int8;
+                v_fmt_ = Qwen4KvFmt::Int8;
+                break;
+            case 4:
+                k_fmt_ = Qwen4KvFmt::Int8;
+                v_fmt_ = Qwen4KvFmt::Int4;
+                break;
+            default:
+                throw std::runtime_error("unsupported Qwen4 kv_mode");
+        }
+        if ((k_fmt_ != Qwen4KvFmt::Fp16 || v_fmt_ != Qwen4KvFmt::Fp16) && (c.head_dim % 32 != 0)) {
+            throw std::runtime_error("quantized Qwen4 KV cache requires head_dim divisible by 32");
+        }
+
         sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
                    q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
         upload_weights(model, weight_vram_limit());
@@ -249,6 +274,19 @@ public:
         }
         active_ = 0;
         sync();
+        {
+            const char* fmt_name = "fp16";
+            if (k_fmt_ == Qwen4KvFmt::Int8 && v_fmt_ == Qwen4KvFmt::Int8) fmt_name = "int8";
+            else if (k_fmt_ == Qwen4KvFmt::Int8 && v_fmt_ == Qwen4KvFmt::Int4) fmt_name = "int8_4";
+            else if (k_fmt_ == Qwen4KvFmt::Int4 && v_fmt_ == Qwen4KvFmt::Int4) fmt_name = "int4";
+            const int kv_width = c.n_kv_heads * c.head_dim;
+            const size_t total_kv_layers = size_t(n_sparse_) + (opt_.mtp ? 1 : 0);
+            const size_t row_bytes = qwen4_kv_row_bytes(kv_width, k_fmt_) + qwen4_kv_row_bytes(kv_width, v_fmt_);
+            const size_t total_bytes = size_t(opt_.n_seq) * total_kv_layers * size_t(opt_.max_ctx) * row_bytes;
+            std::fprintf(stderr, "Qwen4 KV cache: %s (%s, %.1f MiB for %d ctx x %d seq)\n",
+                         fmt_name, opt_.max_ctx >= 32768 ? "host RAM" : "VRAM",
+                         double(total_bytes) / (1024.0 * 1024.0), opt_.max_ctx, opt_.n_seq);
+        }
     }
 
     ~CudaQwen4Engine() override {
@@ -514,6 +552,8 @@ public:
         h.n_sparse = n_sparse_;
         h.has_mtp = opt_.mtp ? 1 : 0;
         h.kv_width = kv_width;
+        h.k_fmt = int32_t(k_fmt_);
+        h.v_fmt = int32_t(v_fmt_);
         h.index_dim = q.index_dim;
         h.index_group = q.index_group;
         h.payload_bytes = l2_payload_bytes(n_tokens);
@@ -523,12 +563,13 @@ public:
         uint8_t* p = out.data() + sizeof(h);
 
         auto save_state = [&](const Qwen4SparseState& st, const SparseHostView& hv, int tokens) {
-            const size_t kv_elems = size_t(tokens) * kv_width;
+            const size_t k_bytes = size_t(tokens) * qwen4_kv_row_bytes(kv_width, k_fmt_);
+            const size_t v_bytes = size_t(tokens) * qwen4_kv_row_bytes(kv_width, v_fmt_);
             const size_t idx_elems = size_t(tokens / q.index_group) * q.index_dim;
-            copy_d2h(p, st.k, hv.k, kv_elems);
-            p += kv_elems * sizeof(__half);
-            copy_d2h(p, st.v, hv.v, kv_elems);
-            p += kv_elems * sizeof(__half);
+            copy_d2h(p, st.k, hv.k, k_bytes);
+            p += k_bytes;
+            copy_d2h(p, st.v, hv.v, v_bytes);
+            p += v_bytes;
             copy_d2h(p, st.index_keys, hv.index_keys, idx_elems);
             p += idx_elems * sizeof(float);
         };
@@ -552,11 +593,13 @@ public:
         const auto& c = cfg_;
         const auto& q = c.qwen4;
         const int kv_width = c.n_kv_heads * c.head_dim;
-        if (h.magic != 0x51344B31u ||
+        if (h.magic != 0x51344B32u ||
             h.n_tokens < 0 || h.n_tokens > opt_.max_ctx ||
             h.n_sparse != n_sparse_ ||
             h.has_mtp != (opt_.mtp ? 1 : 0) ||
             h.kv_width != kv_width ||
+            h.k_fmt != int32_t(k_fmt_) ||
+            h.v_fmt != int32_t(v_fmt_) ||
             h.index_dim != q.index_dim ||
             h.index_group != q.index_group) {
             return false;
@@ -567,12 +610,13 @@ public:
 
         const uint8_t* p = in.data() + sizeof(Q4KvHdr);
         auto restore_state = [&](Qwen4SparseState& st, SparseHostView& hv, int tokens) {
-            const size_t kv_elems = size_t(tokens) * kv_width;
+            const size_t k_bytes = size_t(tokens) * qwen4_kv_row_bytes(kv_width, k_fmt_);
+            const size_t v_bytes = size_t(tokens) * qwen4_kv_row_bytes(kv_width, v_fmt_);
             const size_t idx_elems = size_t(tokens / q.index_group) * q.index_dim;
-            copy_h2d(st.k, hv.k, p, kv_elems);
-            p += kv_elems * sizeof(__half);
-            copy_h2d(st.v, hv.v, p, kv_elems);
-            p += kv_elems * sizeof(__half);
+            copy_h2d(st.k, hv.k, p, k_bytes);
+            p += k_bytes;
+            copy_h2d(st.v, hv.v, p, v_bytes);
+            p += v_bytes;
             copy_h2d(st.index_keys, hv.index_keys, p, idx_elems);
             p += idx_elems * sizeof(float);
         };
@@ -612,6 +656,8 @@ private:
     std::vector<Sequence> sequences_;
     int active_ = 0;
     bool keep_index_on_device_ = false;
+    Qwen4KvFmt k_fmt_ = Qwen4KvFmt::Fp16;
+    Qwen4KvFmt v_fmt_ = Qwen4KvFmt::Fp16;
 
     QMat embeddings_{}, lm_head_{};
     Qwen4GatedResidualWeights final_mix_{};
@@ -666,11 +712,13 @@ private:
     };
 
     struct Q4KvHdr {
-        uint32_t magic = 0x51344B31u; // "Q4K1"
+        uint32_t magic = 0x51344B32u; // "Q4K2"
         int32_t n_tokens = 0;
         int32_t n_sparse = 0;
         int32_t has_mtp = 0;
         int32_t kv_width = 0;
+        int32_t k_fmt = 0;
+        int32_t v_fmt = 0;
         int32_t index_dim = 0;
         int32_t index_group = 0;
         uint64_t payload_bytes = 0;
@@ -691,14 +739,13 @@ private:
         const auto& c = cfg_;
         const auto& q = c.qwen4;
         const int kv_width = c.n_kv_heads * c.head_dim;
-        const size_t kv_elems = size_t(n_tokens) * kv_width;
+        const size_t kv_row_b = qwen4_kv_row_bytes(kv_width, k_fmt_) + qwen4_kv_row_bytes(kv_width, v_fmt_);
         const size_t idx_elems = size_t(n_tokens / q.index_group) * q.index_dim;
-        size_t bytes = size_t(n_sparse_) * (2 * kv_elems * sizeof(__half) + idx_elems * sizeof(float));
+        size_t bytes = size_t(n_sparse_) * (size_t(n_tokens) * kv_row_b + idx_elems * sizeof(float));
         if (opt_.mtp) {
             const int mtp_tokens = std::max(0, n_tokens - 1);
-            const size_t m_kv = size_t(mtp_tokens) * kv_width;
             const size_t m_idx = size_t(mtp_tokens / q.index_group) * q.index_dim;
-            bytes += 2 * m_kv * sizeof(__half) + m_idx * sizeof(float);
+            bytes += size_t(mtp_tokens) * kv_row_b + m_idx * sizeof(float);
         }
         return bytes;
     }
@@ -1056,7 +1103,7 @@ private:
         sparse_tmp_ = {ff(2 * a), ff(k), ff(k), ff((q.index_heads + 1) * q.index_dim),
                        ff(a), ff(q.index_heads * q.index_dim), state_.alloc<int>(selected),
                        ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
-        if (opt_.max_ctx >= 32768) {
+        if (opt_.max_ctx >= 32768 || k_fmt_ != Qwen4KvFmt::Fp16 || v_fmt_ != Qwen4KvFmt::Fp16) {
             sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(selected) * k);
             sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(selected) * k);
         }
@@ -1094,15 +1141,17 @@ private:
     Qwen4SparseState allocate_sparse(int cap, SparseHostView& host_view) {
         const auto& c = cfg_;
         const auto& q = c.qwen4;
-        const size_t count = size_t(cap) * c.n_kv_heads * c.head_dim;
+        const int kv_width = c.n_kv_heads * c.head_dim;
+        const size_t k_bytes = size_t(cap) * qwen4_kv_row_bytes(kv_width, k_fmt_);
+        const size_t v_bytes = size_t(cap) * qwen4_kv_row_bytes(kv_width, v_fmt_);
         const bool host = cap >= 32768;
-        __half* k_dev = host ? host_cache_.alloc<__half>(count, &host_view.k) : state_.alloc<__half>(count);
-        __half* v_dev = host ? host_cache_.alloc<__half>(count, &host_view.v) : state_.alloc<__half>(count);
+        uint8_t* k_dev = host ? host_cache_.alloc<uint8_t>(k_bytes, &host_view.k) : state_.alloc<uint8_t>(k_bytes);
+        uint8_t* v_dev = host ? host_cache_.alloc<uint8_t>(v_bytes, &host_view.v) : state_.alloc<uint8_t>(v_bytes);
         const size_t index_count = size_t(cap / q.index_group) * q.index_dim;
         float* index = (host && !keep_index_on_device_)
             ? host_cache_.alloc<float>(index_count, &host_view.index_keys)
             : state_.alloc<float>(index_count);
-        return {k_dev, v_dev, index, state_.alloc<float>(q.index_dim), cap};
+        return {k_dev, v_dev, index, state_.alloc<float>(q.index_dim), cap, k_fmt_, v_fmt_};
     }
 
     void allocate_sequence(Sequence& sequence) {
