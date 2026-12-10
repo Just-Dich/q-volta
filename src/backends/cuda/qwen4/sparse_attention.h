@@ -44,6 +44,15 @@ struct Qwen4SparseState {
     int capacity;
     Qwen4KvFmt k_fmt = Qwen4KvFmt::Fp16;
     Qwen4KvFmt v_fmt = Qwen4KvFmt::Fp16;
+    // Optional VRAM L1 KV group cache (dequantized fp16 rows, collision-free Clock/2-Chance LRU).
+    __half* l1_k = nullptr;            // [(l1_cap_groups * group + group - 1) * kv_width]
+    __half* l1_v = nullptr;            // [(l1_cap_groups * group + group - 1) * kv_width]
+    int* l1_group_slot = nullptr;      // [l1_max_groups], -1 when absent
+    int* l1_slot_group = nullptr;      // [l1_cap_groups], -1 when free
+    uint32_t* l1_slot_stamp = nullptr; // [l1_cap_groups], last-use step
+    uint32_t* l1_meta = nullptr;       // [2]: [0]=clock_hand, [1]=step_counter
+    int l1_cap_groups = 0;
+    int l1_max_groups = 0;
 };
 
 struct Qwen4SparseScratch {
@@ -64,7 +73,9 @@ struct Qwen4SparseScratch {
     int* group_slot = nullptr;     // [max_groups], -1 when idle
     int* t1_gather_idx = nullptr;  // [budget + group - 1]
     int* miss_src_ids = nullptr;   // [budget + group - 1]
+    int* miss_dst_ids = nullptr;   // [budget + group - 1]
     int* miss_count = nullptr;     // [1]
+    unsigned long long* l1_stats = nullptr; // optional [2]: [0]=hit_groups, [1]=miss_groups
     int gathered_capacity = 0;     // capacity of gathered_k/v in token rows
     int max_groups = 0;
     float* flash_o = nullptr;      // [heads * flash_max_splits * head_dim]
@@ -93,6 +104,7 @@ struct Qwen4SparseSubProf {
 };
 
 size_t qwen4_sparse_sort_workspace_size(int groups);
+void qwen4_sparse_invalidate_l1(const Qwen4SparseState& state, cudaStream_t stream);
 
 // The cache is written at pos. Callers provide contiguous positions per sequence.
 void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,

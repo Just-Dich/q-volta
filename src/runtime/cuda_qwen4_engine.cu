@@ -294,6 +294,7 @@ public:
         }
         active_ = 0;
         sync();
+        allocate_kv_l1();
         {
             const char* fmt_name = "fp16";
             if (k_fmt_ == Qwen4KvFmt::Int8 && v_fmt_ == Qwen4KvFmt::Int8) fmt_name = "int8";
@@ -724,6 +725,7 @@ public:
             // QSA appends each cache row before it can be read. The first token
             // of each group also replaces the old index accumulator.
         }
+        invalidate_kv_l1(state);
         clear(state.logits, c.vocab);
         host_hidden_.clear();
         host_prefill_logits_.clear();
@@ -853,6 +855,7 @@ public:
             }
         }
         seq.position = h.position;
+        invalidate_kv_l1(seq);
         host_hidden_.clear();
         host_prefill_logits_.clear();
         sync();
@@ -954,6 +957,7 @@ public:
         if (opt_.mtp) {
             restore_state(seq.mtp_cache, seq.mtp_host, std::max(0, h.n_tokens - 1));
         }
+        invalidate_kv_l1(seq);
         sync();
         return true;
     }
@@ -1022,7 +1026,7 @@ private:
     std::vector<Qwen4ExpertRoute> routes_, routes0_, routes1_;
     std::vector<int64_t> rows0_, rows1_;
     std::vector<int32_t> snap_ngram_;
-    int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0;
+    int n_linear_ = 0, n_sparse_ = 0, n_ple_ = 0, ngram_len_ = 0, l1_cap_groups_ = 0;
     Qwen4MoeDma moe_dma_{};
     Qwen4MoeGpuRoute moe_gpu_{};
 
@@ -1243,6 +1247,134 @@ private:
         if (std::strcmp(e, "0") == 0) return 0;
         if (std::strcmp(e, "1") == 0) return 1;
         return 2;
+    }
+
+    static int kv_l1_mib_setting() {
+        const char* e = std::getenv("QV_QWEN4_KV_L1_MIB");
+        if (!e || !*e) return -1;
+        std::string v(e);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (v == "auto") return -1;
+        if (v == "0" || v == "off" || v == "false" || v == "no" || v == "disabled") return 0;
+        size_t mib = 0;
+        const auto [end, err] = std::from_chars(v.data(), v.data() + v.size(), mib);
+        if (err != std::errc{} || end != v.data() + v.size() || mib > (1u << 20)) {
+            throw std::runtime_error("QV_QWEN4_KV_L1_MIB must be 'auto' or a nonnegative MiB count");
+        }
+        return static_cast<int>(mib);
+    }
+
+    void invalidate_kv_l1(Sequence& seq) {
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            if (layers_[i].sparse) {
+                qwen4_sparse_invalidate_l1(seq.layers[i].qsa, stream_.value);
+            }
+        }
+        if (opt_.mtp) {
+            qwen4_sparse_invalidate_l1(seq.mtp_cache, stream_.value);
+        }
+    }
+
+    void allocate_kv_l1() {
+        const int setting = kv_l1_mib_setting();
+        if (setting == 0) return;
+        const bool forced = (setting > 0);
+        if (!forced && opt_.max_ctx < 32768) return;
+
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int max_groups = opt_.max_ctx / q.index_group;
+        const int keep = q.index_budget / q.index_group;
+        if (max_groups <= 0 || keep > 3072) return;
+        const size_t total_kv_layers = size_t(n_sparse_) + (opt_.mtp ? 1 : 0);
+        const size_t n_states = size_t(opt_.n_seq) * total_kv_layers;
+        if (n_states == 0) return;
+
+        size_t free_bytes = 0, total_bytes = 0;
+        check(cudaMemGetInfo(&free_bytes, &total_bytes));
+
+        size_t avail_bytes = 0;
+        if (!forced) {
+            size_t prefill_reserve = 0;
+            if (batch_prefill_enabled()) {
+                int p_cap = opt_.prefill_chunk > 0 ? opt_.prefill_chunk : 2048;
+                if (const int ovr = prefill_chunk_override(); ovr > 0) p_cap = std::min(p_cap, ovr);
+                p_cap = std::min(p_cap, 512);
+                if (p_cap >= 2) {
+                    constexpr size_t base_reserve = 128u << 20;
+                    std::vector<int> candidates;
+                    for (int tc : {512, 256, 128, 64, 32}) {
+                        if (tc <= p_cap) candidates.push_back(tc);
+                    }
+                    if (candidates.empty()) candidates.push_back(p_cap);
+                    for (size_t want_slab : {size_t(8u << 20), size_t(4u << 20)}) {
+                        for (int tc : candidates) {
+                            const auto b = prefill_vram_budget(tc, want_slab);
+                            if (b.total + base_reserve <= free_bytes) {
+                                prefill_reserve = b.total + base_reserve + (24u << 20);
+                                break;
+                            }
+                        }
+                        if (prefill_reserve > 0) break;
+                    }
+                }
+            }
+            if (prefill_reserve == 0) prefill_reserve = (128u << 20) + (24u << 20);
+            avail_bytes = (free_bytes > prefill_reserve) ? (free_bytes - prefill_reserve) : 0;
+        } else {
+            const size_t cap_b = size_t(setting) << 20;
+            const size_t safe_free = (free_bytes > (32u << 20)) ? (free_bytes - (32u << 20)) : 0;
+            avail_bytes = std::min(cap_b, safe_free);
+        }
+
+        const int kv_width = c.n_kv_heads * c.head_dim;
+        const size_t tail_elems = size_t(q.index_group - 1) * kv_width;
+        const size_t fixed_per_state =
+            align256(size_t(max_groups) * sizeof(int)) +
+            2 * align256(tail_elems * sizeof(__half)) +
+            256 + 1024;
+        const size_t per_group_per_state =
+            2 * size_t(q.index_group) * kv_width * sizeof(__half) +
+            sizeof(int) + sizeof(uint32_t);
+        if (avail_bytes <= n_states * fixed_per_state) return;
+
+        const size_t raw_c = (avail_bytes - n_states * fixed_per_state) / (n_states * per_group_per_state);
+        const size_t c_max = std::min<size_t>(
+            size_t(max_groups),
+            forced ? std::max<size_t>(4096, size_t(keep) * 8) : std::max<size_t>(2048, size_t(keep) * 4));
+        const size_t c_min = std::min<size_t>(
+            size_t(max_groups),
+            forced ? size_t(keep) : (size_t(keep) + std::max<size_t>(64, size_t(keep) / 4)));
+        size_t cap_groups = std::min(raw_c, c_max);
+        if (!forced && cap_groups >= 128) cap_groups = (cap_groups / 64) * 64;
+        if (cap_groups < c_min) return;
+
+        const size_t kv_l1_elems = (cap_groups * size_t(q.index_group) + size_t(q.index_group - 1)) * size_t(kv_width);
+        const size_t l1_before = state_.bytes();
+        auto setup_state = [&](Qwen4SparseState& st) {
+            st.l1_k = state_.alloc<__half>(kv_l1_elems);
+            st.l1_v = state_.alloc<__half>(kv_l1_elems);
+            st.l1_group_slot = state_.alloc<int>(size_t(max_groups));
+            st.l1_slot_group = state_.alloc<int>(cap_groups);
+            st.l1_slot_stamp = state_.alloc<uint32_t>(cap_groups);
+            st.l1_meta = state_.alloc<uint32_t>(2);
+            st.l1_cap_groups = int(cap_groups);
+            st.l1_max_groups = max_groups;
+            qwen4_sparse_invalidate_l1(st, stream_.value);
+        };
+        for (auto& seq : sequences_) {
+            for (size_t i = 0; i < layers_.size(); ++i) {
+                if (layers_[i].sparse) setup_state(seq.layers[i].qsa);
+            }
+            if (opt_.mtp) setup_state(seq.mtp_cache);
+        }
+        sync();
+        l1_cap_groups_ = int(cap_groups);
+        const size_t l1_bytes = state_.bytes() - l1_before;
+        std::fprintf(stderr, "Qwen4 KV L1 cache: %.1f MiB VRAM (%d groups = %d tok/layer x %zu layers%s)\n",
+                     double(l1_bytes) / (1024.0 * 1024.0), l1_cap_groups_,
+                     l1_cap_groups_ * q.index_group, total_kv_layers,
+                     opt_.n_seq > 1 ? " x multi-seq" : "");
     }
 
     void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max(),
@@ -1655,6 +1787,17 @@ private:
             sparse_tmp_.gathered_v = state_.alloc<__half>(size_t(gather_rows) * k);
             sparse_tmp_.gathered_capacity = gather_rows;
         }
+        const int l1_setting = kv_l1_mib_setting();
+        if (sparse_tmp_.gathered_k != nullptr || l1_setting > 0) {
+            sparse_tmp_.t1_gather_idx = state_.alloc<int>(selected);
+            sparse_tmp_.miss_src_ids = state_.alloc<int>(selected);
+            sparse_tmp_.miss_dst_ids = state_.alloc<int>(selected);
+            sparse_tmp_.miss_count = state_.alloc<int>(1);
+            if (prof_enabled_) {
+                sparse_tmp_.l1_stats = state_.alloc<unsigned long long>(2);
+                clear(sparse_tmp_.l1_stats, 2);
+            }
+        }
         if (groups > q.index_budget / q.index_group) {
             sparse_tmp_.group_ranks = state_.alloc<uint64_t>(groups);
             sparse_tmp_.sorted_group_ranks = state_.alloc<uint64_t>(groups);
@@ -1663,9 +1806,6 @@ private:
             if (opt_.mtp && sparse_tmp_.gathered_k) {
                 sparse_tmp_.group_slot = state_.alloc<int>(groups);
                 check(cudaMemsetAsync(sparse_tmp_.group_slot, 0xFF, size_t(groups) * sizeof(int), stream_.value));
-                sparse_tmp_.t1_gather_idx = state_.alloc<int>(selected);
-                sparse_tmp_.miss_src_ids = state_.alloc<int>(selected);
-                sparse_tmp_.miss_count = state_.alloc<int>(1);
                 sparse_tmp_.max_groups = groups;
             }
         }
@@ -2623,6 +2763,14 @@ private:
     void flush_profile(bool force) {
         if (!prof_enabled_) return;
         if (prof_mtp_.count >= (force ? 1 : 100)) {
+            unsigned long long h_l1[2] = {0, 0};
+            if (sparse_tmp_.l1_stats && l1_cap_groups_ > 0) {
+                check(cudaMemcpyAsync(h_l1, sparse_tmp_.l1_stats, sizeof(h_l1),
+                                      cudaMemcpyDeviceToHost, stream_.value));
+                sync();
+                clear(sparse_tmp_.l1_stats, 2);
+            }
+            const unsigned long long l1_tot = h_l1[0] + h_l1[1];
             const double inv = 1.0 / prof_mtp_.count;
             if (prof_mtp_.graph_launches > 0) {
                 const double gpu_sum = prof_mtp_.graph_ms + prof_mtp_.ple_ms +
@@ -2634,11 +2782,16 @@ private:
                              prof_mtp_.graph_launches, prof_mtp_.ple_ms * inv, prof_mtp_.sparse_ms * inv,
                              prof_mtp_.moe_off_ms * inv, prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
                 std::fprintf(stderr,
-                             "[qwen4_prof_sub] qsa_core(idx=%.2f gather=%.2f attn=%.2f) sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
+                             "[qwen4_prof_sub] qsa_core(idx=%.2f gather=%.2f attn=%.2f) sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)",
                              prof_mtp_.qsa_idx_ms * inv, prof_mtp_.qsa_gather_ms * inv,
                              prof_mtp_.qsa_attn_ms * inv,
                              prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
                              prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
+                if (l1_tot > 0) {
+                    std::fprintf(stderr, " l1(hit=%.1f%% miss=%llu/%llu)",
+                                 100.0 * double(h_l1[0]) / double(l1_tot), h_l1[1], l1_tot);
+                }
+                std::fprintf(stderr, "\n");
             } else {
                 const double gpu_sum = prof_mtp_.embed_ms + prof_mtp_.ple_ms + prof_mtp_.mix_ms +
                                        prof_mtp_.lin_ms + prof_mtp_.sparse_ms + prof_mtp_.moe_vram_ms +
@@ -2653,13 +2806,18 @@ private:
                              prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
                 std::fprintf(stderr,
                              "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f) "
-                             "sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
+                             "sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)",
                              prof_mtp_.qsa_proj_ms * inv, prof_mtp_.qsa_idx_ms * inv,
                              prof_mtp_.qsa_gather_ms * inv, prof_mtp_.qsa_attn_ms * inv,
                              prof_mtp_.moe_route_ms * inv, prof_mtp_.moe_exp_ms * inv,
                              prof_mtp_.moe_shared_ms * inv,
                              prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
                              prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
+                if (l1_tot > 0) {
+                    std::fprintf(stderr, " l1(hit=%.1f%% miss=%llu/%llu)",
+                                 100.0 * double(h_l1[0]) / double(l1_tot), h_l1[1], l1_tot);
+                }
+                std::fprintf(stderr, "\n");
             }
             prof_mtp_ = {};
         }

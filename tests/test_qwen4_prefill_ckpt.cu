@@ -1160,6 +1160,76 @@ int main() try {
             check_cond("CUDA Graph valid across L1/L2 checkpoint restore",
                        rest_ok && g_gr2 == g_gr && rest_diff == 0.0);
         }
+
+        // 9g: End-to-end VRAM KV L1 cache parity (greedy, T=1.0 spec, L1/L2 checkpoint restore)
+        {
+            qv::EngineOptions o_l1 = o_full;
+            o_l1.kv_mode = 4; // int8_4
+            set_env_var("QV_QWEN4_GRAPH", "1");
+            set_env_var("QV_QWEN4_KV_L1_MIB", "0");
+            auto eng_l1_off = qv::make_cuda_engine(mf, o_l1);
+            set_env_var("QV_QWEN4_KV_L1_MIB", "8");
+            auto eng_l1_on = qv::make_cuda_engine(mf, o_l1);
+            set_env_var("QV_QWEN4_KV_L1_MIB", "");
+            set_env_var("QV_QWEN4_GRAPH", "");
+
+            check_cond("KV L1 cache allocates device state memory",
+                       eng_l1_on->device_bytes_state() > eng_l1_off->device_bytes_state());
+
+            eng_l1_off->reset();
+            eng_l1_off->prefill(prompt.data(), T, 0);
+            int g0_off = eng_l1_off->argmax();
+            std::vector<int> g_off_l1;
+            eng_l1_off->decode_greedy(g0_off, T, 16, g_off_l1, false);
+            eng_l1_off->step(g_off_l1.back(), T + 16);
+            std::vector<float> l_off_l1;
+            eng_l1_off->logits(l_off_l1);
+
+            eng_l1_on->reset();
+            eng_l1_on->prefill(prompt.data(), T, 0);
+            std::vector<uint8_t> ckpt_l1, ckpt_l2;
+            const bool saved_l1 = eng_l1_on->save_checkpoint(ckpt_l1);
+            const bool saved_l2 = eng_l1_on->save_kv_prefix(ckpt_l2, T);
+            int g0_on = eng_l1_on->argmax();
+            std::vector<int> g_on_l1;
+            eng_l1_on->decode_greedy(g0_on, T, 16, g_on_l1, false);
+            eng_l1_on->step(g_on_l1.back(), T + 16);
+            std::vector<float> l_on_l1;
+            eng_l1_on->logits(l_on_l1);
+            const double l1_gdiff = max_abs_diff(l_off_l1, l_on_l1);
+            std::printf("    KV L1 E2E greedy max_diff=%.3e (state=%zu vs off=%zu)\n",
+                        l1_gdiff, eng_l1_on->device_bytes_state(), eng_l1_off->device_bytes_state());
+            check_cond("KV L1 E2E greedy MTP bit-exact == L1-off",
+                       g0_on == g0_off && g_on_l1 == g_off_l1 && l1_gdiff == 0.0);
+
+            qv::SpecSamplingParams sp_l1;
+            sp_l1.temperature = 1.0f;
+            sp_l1.top_k = 20;
+            sp_l1.top_p = 0.95f;
+            sp_l1.min_p = 0.0f;
+            sp_l1.seed = 909;
+            eng_l1_off->reset();
+            eng_l1_off->prefill(prompt.data(), T, 0);
+            std::vector<int> sg_off, sg_on;
+            eng_l1_off->decode_speculative(eng_l1_off->argmax(), T, 16, sp_l1, sg_off);
+            eng_l1_on->reset();
+            eng_l1_on->prefill(prompt.data(), T, 0);
+            eng_l1_on->decode_speculative(eng_l1_on->argmax(), T, 16, sp_l1, sg_on);
+            check_cond("KV L1 E2E T=1.0 top_k=20 top_p=0.95 exact == L1-off", sg_on == sg_off);
+
+            eng_l1_on->reset();
+            const bool rest_ok = saved_l1 && saved_l2 &&
+                                 eng_l1_on->restore_kv_prefix(ckpt_l2) &&
+                                 eng_l1_on->restore_checkpoint(ckpt_l1);
+            std::vector<int> g_on_l1_r;
+            eng_l1_on->decode_greedy(g0_on, T, 16, g_on_l1_r, false);
+            eng_l1_on->step(g_on_l1_r.back(), T + 16);
+            std::vector<float> l_on_l1_r;
+            eng_l1_on->logits(l_on_l1_r);
+            const double rest_l1_diff = max_abs_diff(l_on_l1, l_on_l1_r);
+            check_cond("KV L1 E2E valid across L1/L2 checkpoint restore",
+                       rest_ok && g_on_l1_r == g_on_l1 && rest_l1_diff == 0.0);
+        }
     }
 
     // 9e: Direct kernel parity for split MoE GEMVs (incl. K=512), zero-stack parallel routing,
@@ -1381,7 +1451,10 @@ int main() try {
                 cudaMemset(t.group_slot, 0xff, size_t(MAX_G) * sizeof(int));
                 cudaMalloc(&t.t1_gather_idx, size_t(SEL_N) * sizeof(int));
                 cudaMalloc(&t.miss_src_ids, size_t(SEL_N) * sizeof(int));
+                cudaMalloc(&t.miss_dst_ids, size_t(SEL_N) * sizeof(int));
                 cudaMalloc(&t.miss_count, sizeof(int));
+                cudaMalloc(&t.l1_stats, 2 * sizeof(unsigned long long));
+                cudaMemset(t.l1_stats, 0, 2 * sizeof(unsigned long long));
                 t.flash_max_splits = 16;
                 cudaMalloc(&t.flash_o, size_t(HEADS) * t.flash_max_splits * HD * sizeof(float));
                 cudaMalloc(&t.flash_m, size_t(HEADS) * t.flash_max_splits * sizeof(float));
@@ -1444,18 +1517,121 @@ int main() try {
             for (int i = 0; i < BUD; ++i) {
                 if (sel_h[i] != i) tie_ok = false;
             }
-            check_cond("Sparse RadixSort(32,64) tied-score ascending group order", tie_ok);
-
             auto free_sp_state = [](qv::cuda::Qwen4SparseState& st) {
                 cudaFree(st.k); cudaFree(st.v); cudaFree(st.index_keys); cudaFree(st.index_sum);
             };
+            check_cond("Sparse RadixSort(32,64) tied-score ascending group order", tie_ok);
+
+            // Direct VRAM KV L1 cache parity (eviction + hit reuse + pair + write-invalidation rollback + seq)
+            {
+                constexpr int L1_CAP = 68; // keeps > BUD/GRP=64 while forcing Clock evictions when groups=66..70
+                auto st_l1 = alloc_sp_state();
+                st_l1.l1_cap_groups = L1_CAP;
+                st_l1.l1_max_groups = MAX_G;
+                cudaMalloc(&st_l1.l1_k, (size_t(L1_CAP) * GRP + GRP - 1) * KV_W * sizeof(__half));
+                cudaMalloc(&st_l1.l1_v, (size_t(L1_CAP) * GRP + GRP - 1) * KV_W * sizeof(__half));
+                cudaMalloc(&st_l1.l1_group_slot, size_t(MAX_G) * sizeof(int));
+                cudaMalloc(&st_l1.l1_slot_group, size_t(L1_CAP) * sizeof(int));
+                cudaMalloc(&st_l1.l1_slot_stamp, size_t(L1_CAP) * sizeof(uint32_t));
+                cudaMalloc(&st_l1.l1_meta, 2 * sizeof(uint32_t));
+                qv::cuda::qwen4_sparse_invalidate_l1(st_l1, stream);
+
+                // Sync st_ref and st_l1 to identical prefix [0..264)
+                for (int p = 0; p < 264; ++p) {
+                    qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(p) * H, d_out1, p, stream, true);
+                    qv::cuda::qwen4_sparse_attention(spc, spw, st_l1, sc1, d_in_all + size_t(p) * H, d_out2, p, stream, true);
+                }
+                cudaMemsetAsync(sc1.l1_stats, 0, 2 * sizeof(unsigned long long), stream);
+
+                // Single-token multi-step (forces evictions across 264..269)
+                double l1_single_diff = 0.0;
+                for (int p = 264; p < 270; ++p) {
+                    const int slot_i = p % 266;
+                    qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(slot_i) * H, d_out1, p, stream);
+                    qv::cuda::qwen4_sparse_attention(spc, spw, st_l1, sc1, d_in_all + size_t(slot_i) * H, d_out2, p, stream);
+                    cudaStreamSynchronize(stream);
+                    std::vector<float> o1(H), o2(H);
+                    cudaMemcpy(o1.data(), d_out1, size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o2.data(), d_out2, size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < H; ++i) l1_single_diff = std::max(l1_single_diff, std::abs(double(o1[i]) - double(o2[i])));
+                }
+                unsigned long long h_l1_st[2] = {0, 0};
+                cudaMemcpy(h_l1_st, sc1.l1_stats, sizeof(h_l1_st), cudaMemcpyDeviceToHost);
+                std::printf("    Sparse KV L1 single(264..269) max_diff=%.3e hits=%llu misses=%llu\n",
+                            l1_single_diff, h_l1_st[0], h_l1_st[1]);
+                check_cond("Sparse KV L1 single-token bit-exact & hits > 0", l1_single_diff == 0.0 && h_l1_st[0] > 0);
+
+                // Paired T=2 (pos 270, 272) + rollback overwrite at pos 271 (write-invalidation) + explicit invalidate_l1
+                double l1_pair_diff = 0.0;
+                for (int p0 : {270, 272}) {
+                    qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_ref, sc1, sc2, d_in_all + size_t(p0 - 264) * H, d_out1, d_snap, p0, stream);
+                    qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_l1, sc1, sc2, d_in_all + size_t(p0 - 264) * H, d_out2, d_snap, p0, stream);
+                    cudaStreamSynchronize(stream);
+                    std::vector<float> o1(2 * H), o2(2 * H);
+                    cudaMemcpy(o1.data(), d_out1, size_t(2 * H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o2.data(), d_out2, size_t(2 * H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < 2 * H; ++i) l1_pair_diff = std::max(l1_pair_diff, std::abs(double(o1[i]) - double(o2[i])));
+                }
+                // Rollback to pos 272 and overwrite 272..273 with different vectors -> tests store_kv write-invalidation
+                qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_ref, sc1, sc2, d_in_all + size_t(10) * H, d_out1, d_snap, 272, stream);
+                qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_l1, sc1, sc2, d_in_all + size_t(10) * H, d_out2, d_snap, 272, stream);
+                qv::cuda::qwen4_sparse_invalidate_l1(st_l1, stream);
+                qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_ref, sc1, sc2, d_in_all + size_t(12) * H, d_out1, d_snap, 274, stream);
+                qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_l1, sc1, sc2, d_in_all + size_t(12) * H, d_out2, d_snap, 274, stream);
+                cudaStreamSynchronize(stream);
+                {
+                    std::vector<float> o1(2 * H), o2(2 * H);
+                    cudaMemcpy(o1.data(), d_out1, size_t(2 * H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o2.data(), d_out2, size_t(2 * H) * sizeof(float), cudaMemcpyDeviceToHost);
+                    for (int i = 0; i < 2 * H; ++i) l1_pair_diff = std::max(l1_pair_diff, std::abs(double(o1[i]) - double(o2[i])));
+                }
+                std::printf("    Sparse KV L1 pair+rollback+invalidate max_diff=%.3e\n", l1_pair_diff);
+                check_cond("Sparse KV L1 pair + write-invalidation rollback bit-exact", l1_pair_diff == 0.0);
+
+                // Prefill seq (T=8 at pos0=276, groups > keep, so L1 lookup + seq store write-invalidation active)
+                constexpr int T_SEQ = 8;
+                qv::cuda::LinearPrefill lp;
+                lp.init(stream, 4u << 20);
+                qv::cuda::Qwen4SparseSeqScratch seq_sc{};
+                cudaMalloc(&seq_sc.q, size_t(T_SEQ) * 2 * HEADS * HD * sizeof(float));
+                cudaMalloc(&seq_sc.k, size_t(T_SEQ) * KV_W * sizeof(float));
+                cudaMalloc(&seq_sc.v, size_t(T_SEQ) * KV_W * sizeof(float));
+                cudaMalloc(&seq_sc.index_qk, size_t(T_SEQ) * (IH + 1) * ID * sizeof(float));
+                cudaMalloc(&seq_sc.q_norm, size_t(T_SEQ) * HEADS * HD * sizeof(float));
+                cudaMalloc(&seq_sc.mixed_h, size_t(T_SEQ) * HEADS * HD * sizeof(__half));
+                std::vector<__half> in_seq_h(size_t(T_SEQ) * H);
+                for (size_t i = 0; i < in_seq_h.size(); ++i) in_seq_h[i] = __float2half(in_all[i]);
+                __half* d_in_seq_h = static_cast<__half*>(upload_bytes(in_seq_h.data(), in_seq_h.size() * sizeof(__half)));
+                float *d_seq_out1 = nullptr, *d_seq_out2 = nullptr;
+                cudaMalloc(&d_seq_out1, size_t(T_SEQ) * H * sizeof(float));
+                cudaMalloc(&d_seq_out2, size_t(T_SEQ) * H * sizeof(float));
+                qv::cuda::qwen4_sparse_attention_seq(lp, spc, spw, st_ref, sc1, seq_sc, d_in_seq_h, d_seq_out1, 276, T_SEQ, stream);
+                qv::cuda::qwen4_sparse_attention_seq(lp, spc, spw, st_l1, sc1, seq_sc, d_in_seq_h, d_seq_out2, 276, T_SEQ, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<float> so1(size_t(T_SEQ) * H), so2(size_t(T_SEQ) * H);
+                cudaMemcpy(so1.data(), d_seq_out1, size_t(T_SEQ) * H * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(so2.data(), d_seq_out2, size_t(T_SEQ) * H * sizeof(float), cudaMemcpyDeviceToHost);
+                double l1_seq_diff = 0.0;
+                for (size_t i = 0; i < so1.size(); ++i) l1_seq_diff = std::max(l1_seq_diff, std::abs(double(so1[i]) - double(so2[i])));
+                std::printf("    Sparse KV L1 seq(T=8) max_diff=%.3e\n", l1_seq_diff);
+                check_cond("Sparse KV L1 seq prefill bit-exact", l1_seq_diff == 0.0);
+
+                cudaFree(seq_sc.q); cudaFree(seq_sc.k); cudaFree(seq_sc.v);
+                cudaFree(seq_sc.index_qk); cudaFree(seq_sc.q_norm); cudaFree(seq_sc.mixed_h);
+                cudaFree(d_in_seq_h); cudaFree(d_seq_out1); cudaFree(d_seq_out2);
+                cudaFree(st_l1.l1_k); cudaFree(st_l1.l1_v); cudaFree(st_l1.l1_group_slot);
+                cudaFree(st_l1.l1_slot_group); cudaFree(st_l1.l1_slot_stamp); cudaFree(st_l1.l1_meta);
+                free_sp_state(st_l1);
+            }
+
             auto free_sp_scratch = [](qv::cuda::Qwen4SparseScratch& t) {
                 cudaFree(t.q); cudaFree(t.k); cudaFree(t.v); cudaFree(t.index_qk);
                 cudaFree(t.q_norm); cudaFree(t.index_q_norm); cudaFree(t.selected);
                 cudaFree(t.logits); cudaFree(t.mixed); cudaFree(t.sums);
                 cudaFree(t.gathered_k); cudaFree(t.gathered_v); cudaFree(t.group_ranks);
                 cudaFree(t.sorted_group_ranks); cudaFree(t.sort_workspace);
-                cudaFree(t.group_slot); cudaFree(t.t1_gather_idx); cudaFree(t.miss_src_ids); cudaFree(t.miss_count);
+                cudaFree(t.group_slot); cudaFree(t.t1_gather_idx); cudaFree(t.miss_src_ids); cudaFree(t.miss_dst_ids); cudaFree(t.miss_count);
+                cudaFree(t.l1_stats);
                 cudaFree(t.flash_o); cudaFree(t.flash_m); cudaFree(t.flash_l);
             };
             free_sp_state(st_ref); free_sp_state(st_pair); free_sp_state(st_pair_null);
