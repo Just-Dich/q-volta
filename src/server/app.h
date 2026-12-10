@@ -74,7 +74,7 @@ struct Task {
     ToolFormat tool_fmt = ToolFormat::Generic;
     Value json_schema, response_fields, logit_bias_echo, stop_echo;
     // chat
-    bool include_usage = false, thinking_open = false;
+    bool include_usage = false, thinking_open = false, think_end_by_token = false;
     std::string reasoning_format = "none";  // none | deepseek | deepseek-legacy (resolved)
     std::string think_start = "<think>", think_end = "</think>";
     int reasoning_budget = -1;  // --reasoning-budget N (N > 0): after N reasoning tokens the thinking block is closed by the server
@@ -105,6 +105,7 @@ struct GenResult {
     std::string stop_type = "none", stopping_word;  // none | eos | word | limit
     bool truncated = false, aborted = false, has_new_line = false;
     int n_prompt = 0, n_cache = 0, n_prompt_eval = 0, n_decoded = 0, tokens_cached = 0, id_slot = 0;
+    size_t think_end_pos = std::string::npos;
     double prompt_ms = 0, predicted_ms = 0;
 };
 
@@ -114,6 +115,7 @@ struct Chunk {
     std::vector<TokProb> probs;
     int n_decoded = 0;
     int n_cache = 0, n_prompt_eval = 0;     // timing snapshot (timings_per_token)
+    size_t think_end_pos = std::string::npos;
     double prompt_ms = 0, predicted_ms = 0;
 };
 

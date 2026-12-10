@@ -35,6 +35,132 @@ jd::Value defuse_special_value(const jd::Value& v, const Tokenizer& tok) {
     if (v.is_object()) { jd::Value r = jd::Value::object(); for (auto& m : v.members()) r.append(m.first, defuse_special_value(m.second, tok)); return r; }
     return v;
 }
+
+// Protect literal added tokens (<think>, </think>, <|im_start|>, ...) in message text without polluting prompt text:
+// temporarily insert kLitMark after byte 0 before Jinja rendering, then strip kLitMark and encode literal segments with parse_special=false.
+constexpr std::string_view kLitMark = "\xEE\x80\x80\xEE\x80\x81";
+
+std::string mark_literal_specials_text(const std::string& in, const Tokenizer& tok) {
+    const auto& added = tok.added_tokens();
+    if (in.empty() || added.empty() || in.find(kLitMark) != std::string::npos) return in;
+    bool lead[256] = {};
+    for (const auto& [s, _] : added) {
+        if (s.size() >= 2) lead[(unsigned char)s[0]] = true;
+    }
+    bool any_lead = false;
+    for (unsigned char c : in) {
+        if (lead[c]) { any_lead = true; break; }
+    }
+    if (!any_lead) return in;
+    std::string out;
+    size_t i = 0, copy_from = 0;
+    while (i < in.size()) {
+        if (lead[(unsigned char)in[i]]) {
+            bool hit = false;
+            for (const auto& [s, _] : added) {
+                if (s.size() >= 2 && in.compare(i, s.size(), s) == 0) {
+                    if (out.empty()) out.reserve(in.size() + kLitMark.size() * 2);
+                    out.append(in, copy_from, i - copy_from);
+                    out.push_back(s[0]);
+                    out.append(kLitMark);
+                    out.append(s, 1, std::string::npos);
+                    i += s.size();
+                    copy_from = i;
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) continue;
+        }
+        ++i;
+    }
+    if (copy_from == 0) return in;
+    out.append(in, copy_from, std::string::npos);
+    return out;
+}
+
+jd::Value mark_literal_specials_value(const jd::Value& v, const Tokenizer& tok) {
+    if (v.is_string()) return jd::Value(mark_literal_specials_text(v.as_string(), tok));
+    if (v.is_array()) {
+        jd::Value r = jd::Value::array();
+        for (const auto& x : v.items()) r.push(mark_literal_specials_value(x, tok));
+        return r;
+    }
+    if (v.is_object()) {
+        jd::Value r = jd::Value::object();
+        for (const auto& m : v.members()) {
+            const bool keep_raw = (m.first == "role" || m.first == "type" || m.first == "id" || m.first == "tool_call_id");
+            r.append(m.first, keep_raw ? m.second : mark_literal_specials_value(m.second, tok));
+        }
+        return r;
+    }
+    return v;
+}
+
+void encode_prompt_protecting_literals(const Tokenizer& tok, const std::string& rendered,
+                                       std::string& clean_out, std::vector<int>& ids_out) {
+    if (rendered.find(kLitMark) == std::string::npos) {
+        clean_out = rendered;
+        ids_out = tok.encode(rendered, true);
+        return;
+    }
+    clean_out.clear();
+    clean_out.reserve(rendered.size());
+    ids_out.clear();
+    const auto& added = tok.added_tokens();
+    auto emit_clean_ordinary = [&](size_t from, size_t to) {
+        if (to <= from) return;
+        std::string seg;
+        seg.reserve(to - from);
+        size_t pos = from;
+        while (pos < to) {
+            const size_t mk = rendered.find(kLitMark, pos);
+            if (mk == std::string::npos || mk >= to) {
+                seg.append(rendered, pos, to - pos);
+                break;
+            }
+            seg.append(rendered, pos, mk - pos);
+            pos = mk + kLitMark.size();
+        }
+        clean_out += seg;
+        if (!seg.empty()) {
+            auto part = tok.encode(seg, false);
+            ids_out.insert(ids_out.end(), part.begin(), part.end());
+        }
+    };
+    size_t i = 0, seg_start = 0;
+    while (i < rendered.size()) {
+        bool hit = false;
+        for (const auto& [s, id] : added) {
+            if (!s.empty() && rendered.compare(i, s.size(), s) == 0) {
+                emit_clean_ordinary(seg_start, i);
+                clean_out += s;
+                ids_out.push_back(id);
+                i += s.size();
+                seg_start = i;
+                hit = true;
+                break;
+            }
+        }
+        if (!hit) ++i;
+    }
+    emit_clean_ordinary(seg_start, rendered.size());
+}
+
+class StopTokenConstraint final : public qv::TokenConstraint {
+   public:
+    explicit StopTokenConstraint(const std::vector<int>& stop_ids) : stops_(stop_ids) {}
+    bool awaiting() const override { return true; }
+    bool is_dead() const override { return false; }
+    bool is_eog(int tok) const override {
+        return std::find(stops_.begin(), stops_.end(), tok) != stops_.end();
+    }
+    bool probe_allowed(int) const override { return true; }
+    bool try_accept(int) override { return true; }
+    void mask_logits(float*, size_t) override {}
+   private:
+    std::vector<int> stops_;
+};
 }  // namespace
 
 namespace {
@@ -526,8 +652,9 @@ Task App::parse_task(const Value& body, Kind kind) {
             }
         }
         ChatInput ci;
-        // Inkling only (other templates keep llama.cpp's behaviour of parsing special-token text in content).
+        // Inkling escapes literal "<|...|>" with U+200B; Qwen4 protects literal special tokens cleanly with mark+parse_special=false.
         if (tok.token_id("<|content_thinking|>") >= 0) ci.messages = defuse_special_value(*msgs, tok);
+        else if (model_arch == "qwen4_moe") ci.messages = mark_literal_specials_value(*msgs, tok);
         else ci.messages = *msgs;
         if (has_tools) ci.tools = *tools;
         ci.tool_choice = tool_choice;
@@ -605,8 +732,7 @@ Task App::parse_task(const Value& body, Kind kind) {
         try { co = tmpl->apply(ci); }
         catch (const ApiError&) { throw; }
         catch (const std::exception& e) { throw_error(400, e.what()); }
-        t.prompt_text = co.prompt;
-        t.prompt = tok.encode(co.prompt, true);
+        encode_prompt_protecting_literals(tok, co.prompt, t.prompt_text, t.prompt);
         if (!images.empty() || (venc && image_token_id >= 0 && std::count(t.prompt.begin(), t.prompt.end(), image_token_id) > 0)) {
             // each template placeholder token becomes one token per image embedding row (HF Inkling2Processor.replace_image_token)
             size_t np = std::count(t.prompt.begin(), t.prompt.end(), image_token_id);
@@ -631,6 +757,8 @@ Task App::parse_task(const Value& body, Kind kind) {
         t.thinking_open = co.thinking_open;
         t.think_start = co.think_start;
         t.think_end = co.think_end;
+        const int te_id = (co.tool_format != ToolFormat::Inkling && !co.think_end.empty()) ? tok.token_id(co.think_end) : -1;
+        t.think_end_by_token = (te_id >= 0 && tok.is_added(te_id));
         t.reasoning_budget = o.reasoning_budget;
         t.reasoning_budget_msg = o.reasoning_budget_message;
         t.stops.insert(t.stops.end(), co.additional_stops.begin(), co.additional_stops.end());
@@ -1111,12 +1239,17 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             const bool spec_was_ok = spec_ok;
             int reason_toks = 0;
             bool budget_hit = false;
+            const int think_end_id = (t.think_end_by_token && !t.think_end.empty()) ? tok.token_id(t.think_end) : -1;
+            size_t think_end_offset = std::string::npos;
             auto in_reasoning = [&]() -> bool {  // is the model currently inside its thinking block (prompt-opened or self-opened, not yet closed)?
                 const std::string seen = r.content + pending;
                 if (t.tool_fmt == ToolFormat::Inkling) {
                     const size_t a = seen.rfind("<|content_thinking|>"), b = seen.rfind("<|end_message|>");
                     if (a == std::string::npos) return t.thinking_open && b == std::string::npos;
                     return b == std::string::npos || b < a;
+                }
+                if (think_end_id >= 0) {
+                    return (t.thinking_open || seen.find(t.think_start) != std::string::npos) && think_end_offset == std::string::npos;
                 }
                 return (t.thinking_open || seen.find(t.think_start) != std::string::npos) && seen.find(t.think_end) == std::string::npos;
             };
@@ -1174,6 +1307,10 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 const bool trigger_fired = was_awaiting && !gmask->state().awaiting_trigger();
                 std::string piece = dec.push(tk);
                 if (!o.special && t.tool_fmt != ToolFormat::Inkling && tok.is_added(tk)) { std::string b = tok.token_bytes(tk); if (b.size() > 4 && b.rfind("<|", 0) == 0 && b.compare(b.size() - 2, 2, "|>") == 0) piece.clear(); }
+                if (think_end_id >= 0 && tk == think_end_id && think_end_offset == std::string::npos) {
+                    const size_t piece_off = piece.size() >= t.think_end.size() ? (piece.size() - t.think_end.size()) : 0;
+                    think_end_offset = r.content.size() + pending.size() + piece_off;
+                }
                 pending += piece;
                 // stop strings
                 size_t hit = std::string::npos;
@@ -1185,6 +1322,9 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 ck.n_decoded = n;
                 if (hit != std::string::npos) {
                     pending.resize(hit);
+                    if (think_end_offset != std::string::npos && think_end_offset >= r.content.size() + pending.size()) {
+                        think_end_offset = std::string::npos;
+                    }
                     hit_stop_word = true;
                     r.stop_type = "word";
                     r.stopping_word = hit_word;
@@ -1192,6 +1332,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     r.content += pending;
                     pending.clear();
                     stamp(ck);
+                    ck.think_end_pos = think_end_offset;
                     if (!on_chunk(ck)) r.aborted = true;
                     ck = Chunk();
                     break;
@@ -1206,6 +1347,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     ck.text = out;
                     r.content += out;
                     stamp(ck);
+                    ck.think_end_pos = think_end_offset;
                     if (!on_chunk(ck)) { r.aborted = true; break; }
                     ck = Chunk();
                 }
@@ -1324,19 +1466,23 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     if (room >= 2) {
                         la_base_pos = cached_.size();
                         la_saved = gmask != nullptr && !mtp_gram && !multi_seq && eng->has_state_save();
-                        std::unique_ptr<grammar::GrammarTokenConstraint> gtc;
-                        if (mtp_gram) gtc = std::make_unique<grammar::GrammarTokenConstraint>(gmask->state().fork(), stop_ids);
+                        std::unique_ptr<qv::TokenConstraint> tc_owned;
+                        if (mtp_gram) tc_owned = std::make_unique<grammar::GrammarTokenConstraint>(gmask->state().fork(), stop_ids);
+                        else if (!t.ignore_eos && !stop_ids.empty() && eng->has_constrained_mtp())
+                            tc_owned = std::make_unique<StopTokenConstraint>(stop_ids);
                         if (chunk_greedy_ok) {
                             EngOp op(*this, sid);
                             if (la_saved) eng->state_save();
-                            if (gtc) eng->decode_greedy_constrained(tk, (int)la_base_pos, room, lookahead, gtc.get());
-                            else {
-                                static const bool lookup = std::getenv("QV_INK_LOOKUP_DRAFT") != nullptr;
-                                const auto draft = lookup && !gmask
-                                    ? lookup_draft(cached_, tk, std::min(room - 1, eng->greedy_draft_limit()))
-                                    : std::span<const int>{};
-                                if (draft.empty() || !eng->verify_greedy_draft(tk, (int)la_base_pos, draft, lookahead))
-                                    eng->decode_greedy(tk, (int)la_base_pos, room, lookahead, false);
+                            static const bool lookup = std::getenv("QV_INK_LOOKUP_DRAFT") != nullptr;
+                            const auto draft = lookup && !gmask
+                                ? lookup_draft(cached_, tk, std::min(room - 1, eng->greedy_draft_limit()))
+                                : std::span<const int>{};
+                            if (!draft.empty() && eng->verify_greedy_draft(tk, (int)la_base_pos, draft, lookahead)) {
+                                // lookahead filled by draft verifier
+                            } else if (tc_owned) {
+                                eng->decode_greedy_constrained(tk, (int)la_base_pos, room, lookahead, tc_owned.get());
+                            } else {
+                                eng->decode_greedy(tk, (int)la_base_pos, room, lookahead, false);
                             }
                         } else {
                             auto has_sampler = [&](const char* name) {
@@ -1351,7 +1497,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                             ssp.seed = sampler.next_seed();
                             EngOp op(*this, sid);
                             if (la_saved) eng->state_save();
-                            if (gtc) eng->decode_speculative_constrained(tk, (int)la_base_pos, room, ssp, lookahead, gtc.get());
+                            if (tc_owned) eng->decode_speculative_constrained(tk, (int)la_base_pos, room, ssp, lookahead, tc_owned.get());
                             else eng->decode_speculative(tk, (int)la_base_pos, room, ssp, lookahead);
                         }
                         if (!lookahead.empty()) {
@@ -1373,7 +1519,8 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                 if (forced.empty() && t.reasoning_end && t.reasoning_end->exchange(false)) {
                     // "skip reasoning": close the thinking block by feeding the end marker as if the model had written it
                     const std::string seen = r.content + pending;
-                    const bool inside = (t.thinking_open || seen.find(t.think_start) != std::string::npos) && seen.find(t.think_end) == std::string::npos;
+                    const bool closed = think_end_id >= 0 ? (think_end_offset != std::string::npos) : (seen.find(t.think_end) != std::string::npos);
+                    const bool inside = (t.thinking_open || seen.find(t.think_start) != std::string::npos) && !closed;
                     if (inside) { auto ids = tok.encode("\n" + t.think_end + "\n\n", true); forced.assign(ids.begin(), ids.end()); }
                 }
                 if (!forced.empty()) { tk = forced.front(); forced.erase(forced.begin()); have_tp = false; }
@@ -1385,9 +1532,11 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     ck.text = pending;
                     r.content += pending;
                     stamp(ck);
+                    ck.think_end_pos = think_end_offset;
                     on_chunk(ck);
                 }
             }
+            r.think_end_pos = think_end_offset;
             r.predicted_ms = ms(td0, now());
             if (std::getenv("QV_MTP_DEBUG")) { qv::MtpStats ms_; eng->mtp_stats(ms_); std::fprintf(stderr, "[qv_server] mtp stats: cycles=%ld accepted=%ld plain_steps=%ld\n", ms_.cycles, ms_.accepted, ms_.plain_steps); }
             if (r.tokens_cached == 0) r.tokens_cached = (int)cached_.size();

@@ -1229,6 +1229,41 @@ int main() try {
             const double rest_l1_diff = max_abs_diff(l_on_l1, l_on_l1_r);
             check_cond("KV L1 E2E valid across L1/L2 checkpoint restore",
                        rest_ok && g_on_l1_r == g_on_l1 && rest_l1_diff == 0.0);
+
+            // 9h: StopTokenConstraint (awaiting=true, is_eog only) stops MTP greedy & speculative cleanly on EOG
+            if (g_on_l1.size() >= 6 && sg_on.size() >= 7) {
+                struct LocalStopTc final : public qv::TokenConstraint {
+                    int eog;
+                    explicit LocalStopTc(int t) : eog(t) {}
+                    bool awaiting() const override { return true; }
+                    bool is_dead() const override { return false; }
+                    bool is_eog(int tok) const override { return tok == eog; }
+                    bool probe_allowed(int) const override { return true; }
+                    bool try_accept(int) override { return true; }
+                    void mask_logits(float*, size_t) override {}
+                };
+                const int eog_g = g_on_l1[4];
+                LocalStopTc tc_g(eog_g);
+                eng_l1_on->reset();
+                eng_l1_on->prefill(prompt.data(), T, 0);
+                std::vector<int> g_eog;
+                eng_l1_on->decode_greedy_constrained(g0_on, T, 16, g_eog, &tc_g);
+                bool g_ok = (g_eog.size() == 5 && g_eog.back() == eog_g &&
+                             std::equal(g_eog.begin(), g_eog.end(), g_on_l1.begin()));
+                if (g_ok) eng_l1_on->step(eog_g, T + int(g_eog.size()));
+                check_cond("MTP greedy stops cleanly at EOG with StopTokenConstraint", g_ok);
+
+                const int eog_s = sg_on[5];
+                LocalStopTc tc_s(eog_s);
+                eng_l1_on->reset();
+                eng_l1_on->prefill(prompt.data(), T, 0);
+                std::vector<int> s_eog;
+                eng_l1_on->decode_speculative_constrained(eng_l1_on->argmax(), T, 16, sp_l1, s_eog, &tc_s);
+                bool s_ok = (s_eog.size() == 6 && s_eog.back() == eog_s &&
+                             std::equal(s_eog.begin(), s_eog.end(), sg_on.begin()));
+                if (s_ok) eng_l1_on->step(eog_s, T + int(s_eog.size()));
+                check_cond("MTP speculative T=1.0 stops cleanly at EOG with StopTokenConstraint", s_ok);
+            }
         }
     }
 
