@@ -323,38 +323,56 @@ __global__ void qwen4_route_pair_kernel(const float* __restrict__ logits, int ex
                                         float* __restrict__ task_w1, float* __restrict__ shared_scale) {
     __shared__ float sl[2][512];
     __shared__ uint8_t used[2][512];
-    __shared__ float wv[8];
-    __shared__ int wi[8];
+    __shared__ float wv[2][4];
+    __shared__ int wi[2][4];
     __shared__ int top_e[2][32];
     __shared__ float top_v[2][32];
     __shared__ uint8_t matched1[32];
-    __shared__ float red[32];
+    __shared__ float red2[2][4];
 
     const int tid = threadIdx.x;
+    const int tok = tid >> 7;
+    const int ltid = tid & 127;
+    const int lw = (tid >> 5) & 3;
+    const int lane = tid & 31;
     const int stride = experts + 1;
-    for (int i = tid; i < experts; i += blockDim.x) {
-        sl[0][i] = logits[i];
-        sl[1][i] = logits[stride + i];
-        used[0][i] = 0;
-        used[1][i] = 0;
+    for (int i = ltid; i < experts; i += 128) {
+        sl[tok][i] = logits[size_t(tok) * stride + i];
+        used[tok][i] = 0;
     }
     __syncthreads();
 
-    for (int tok = 0; tok < 2; ++tok) {
-        for (int r = 0; r < topk; ++r) {
-            float bv = -INFINITY;
-            int bi = -1;
-            for (int i = tid; i < experts; i += blockDim.x) {
-                if (!used[tok][i]) {
-                    const float v = sl[tok][i];
-                    if (bi < 0 || v > bv || (v == bv && i < bi)) {
-                        bv = v;
-                        bi = i;
-                    }
+    for (int r = 0; r < topk; ++r) {
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int i = ltid; i < experts; i += 128) {
+            if (!used[tok][i]) {
+                const float v = sl[tok][i];
+                if (bi < 0 || v > bv || (v == bv && i < bi)) {
+                    bv = v;
+                    bi = i;
                 }
             }
+        }
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) {
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            wv[tok][lw] = bv;
+            wi[tok][lw] = bi;
+        }
+        __syncthreads();
+        if (lw == 0) {
+            bv = (lane < 4) ? wv[tok][lane] : -INFINITY;
+            bi = (lane < 4) ? wi[tok][lane] : -1;
+#pragma unroll
+            for (int o = 2; o > 0; o >>= 1) {
                 const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
                 const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
                 if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
@@ -362,53 +380,38 @@ __global__ void qwen4_route_pair_kernel(const float* __restrict__ logits, int ex
                     bi = oi;
                 }
             }
-            if ((tid & 31) == 0) {
-                wv[tid >> 5] = bv;
-                wi[tid >> 5] = bi;
+            if (lane == 0) {
+                top_e[tok][r] = bi;
+                top_v[tok][r] = bv;
+                if (bi >= 0) used[tok][bi] = 1;
             }
-            __syncthreads();
-            if (tid < 32) {
-                const int nw = blockDim.x >> 5;
-                bv = (tid < nw) ? wv[tid] : -INFINITY;
-                bi = (tid < nw) ? wi[tid] : -1;
-#pragma unroll
-                for (int o = 16; o > 0; o >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                    if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
-                        bv = ov;
-                        bi = oi;
-                    }
-                }
-                if (tid == 0) {
-                    top_e[tok][r] = bi;
-                    top_v[tok][r] = bv;
-                    if (bi >= 0) used[tok][bi] = 1;
-                }
-            }
-            __syncthreads();
         }
+        __syncthreads();
+    }
 
-        const float maximum = top_v[tok][0];
-        if (normalize_topk) {
-            if (tid < 32) {
-                const float e = (tid < topk) ? expf(top_v[tok][tid] - maximum) : 0.0f;
-                const float sum = warp_sum(e);
-                if (tid < topk) top_v[tok][tid] = e / sum;
+    const float maximum = top_v[tok][0];
+    if (normalize_topk) {
+        if (lw == 0) {
+            const float e = (lane < topk) ? expf(top_v[tok][lane] - maximum) : 0.0f;
+            const float sum = warp_sum(e);
+            if (lane < topk) top_v[tok][lane] = e / sum;
+        }
+    } else {
+        float ls = 0.0f;
+        for (int i = ltid; i < experts; i += 128) {
+            ls += expf(sl[tok][i] - maximum);
+        }
+        ls = warp_sum(ls);
+        if (lane == 0) red2[tok][lw] = ls;
+        __syncthreads();
+        if (lw == 0) {
+            const float ws = warp_sum((lane < 4) ? red2[tok][lane] : 0.0f);
+            if (lane < topk) {
+                top_v[tok][lane] = expf(top_v[tok][lane] - maximum) / ws;
             }
-            __syncthreads();
-        } else {
-            float ls = 0.0f;
-            for (int i = tid; i < experts; i += blockDim.x) {
-                ls += expf(sl[tok][i] - maximum);
-            }
-            const float sum = block_sum(ls, red);
-            if (tid < topk) {
-                top_v[tok][tid] = expf(top_v[tok][tid] - maximum) / sum;
-            }
-            __syncthreads();
         }
     }
+    __syncthreads();
 
     if (tid != 0) return;
     for (int j = 0; j < topk; ++j) matched1[j] = 0;

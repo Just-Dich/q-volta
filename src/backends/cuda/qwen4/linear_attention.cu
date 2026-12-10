@@ -57,29 +57,12 @@ void qwen4_linear_attention_pair(const Qwen4LinearAttentionWeights& w,
                 input + hidden, tmp.sums + hidden / 32, tmp.z + value_width, stream);
     gemv_f16_dual(w.alpha, w.beta, input, tmp.alpha, tmp.beta, stream, 2);
 
-    // Token 0
-    conv_step(tmp.qkv, w.conv, conv_state, tmp.convolved, w.qkv.N, stream);
-    GdnStepArgs args0{tmp.convolved, tmp.alpha, tmp.beta, w.a_neg, w.dt_bias, tmp.z, w.norm,
-                      recurrent_state, tmp.mixed, key_heads, value_heads, head_dim, head_dim, eps, {}};
-    args0.sigmoid_gate = true;
-    gdn_step(args0, stream);
-
-    if (snap_conv) {
-        QV_CUDA_CHECK(cudaMemcpyAsync(snap_conv, conv_state, size_t(w.qkv.N) * 3 * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, stream));
-    }
-    if (snap_rec) {
-        QV_CUDA_CHECK(cudaMemcpyAsync(snap_rec, recurrent_state, size_t(value_heads) * head_dim * head_dim * sizeof(float),
-                                      cudaMemcpyDeviceToDevice, stream));
-    }
-
-    // Token 1
-    conv_step(tmp.qkv + w.qkv.N, w.conv, conv_state, tmp.convolved + w.qkv.N, w.qkv.N, stream);
-    GdnStepArgs args1{tmp.convolved + w.qkv.N, tmp.alpha + value_heads, tmp.beta + value_heads,
-                      w.a_neg, w.dt_bias, tmp.z + value_width, w.norm,
-                      recurrent_state, tmp.mixed + value_width, key_heads, value_heads, head_dim, head_dim, eps, {}};
-    args1.sigmoid_gate = true;
-    gdn_step(args1, stream);
+    // Tokens 0 & 1 fused in registers (snapshot after t=0 written to snap_conv / snap_rec)
+    conv_step_multi(tmp.qkv, w.conv, conv_state, tmp.convolved, w.qkv.N, 2, snap_conv, 0, stream);
+    GdnStepArgs args{tmp.convolved, tmp.alpha, tmp.beta, w.a_neg, w.dt_bias, tmp.z, w.norm,
+                     recurrent_state, tmp.mixed, key_heads, value_heads, head_dim, head_dim, eps, {},
+                     snap_rec, 2, 0, w.qkv.N, value_width, true};
+    gdn_step(args, stream);
 
     xsum32(tmp.mixed, tmp.sums, 2 * value_width, stream);
     gemv_q_pair(w.out, tmp.mixed, tmp.sums, output,

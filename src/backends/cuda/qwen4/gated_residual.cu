@@ -91,6 +91,42 @@ __global__ void injection_gates_seq(const float* weights, const float* normalize
     }
 }
 
+__global__ void injection_gates_pair(const float* __restrict__ weights, const float* __restrict__ normalized,
+                                     float* __restrict__ gates, int streams, int features) {
+    __shared__ float reduction[32];
+    const int s = blockIdx.x;
+    const float* row = weights + size_t(s) * features;
+    const float* x0 = normalized;
+    const float* x1 = normalized + features;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    if ((features & 3) == 0) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const float4* x04 = reinterpret_cast<const float4*>(x0);
+        const float4* x14 = reinterpret_cast<const float4*>(x1);
+        const int n4 = features >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) {
+            const float4 a = row4[i];
+            const float4 b0 = x04[i];
+            const float4 b1 = x14[i];
+            sum0 += a.x * b0.x + a.y * b0.y + a.z * b0.z + a.w * b0.w;
+            sum1 += a.x * b1.x + a.y * b1.y + a.z * b1.z + a.w * b1.w;
+        }
+    } else {
+        for (int i = threadIdx.x; i < features; i += blockDim.x) {
+            const float a = row[i];
+            sum0 += a * x0[i];
+            sum1 += a * x1[i];
+        }
+    }
+    const float dot0 = block_sum(sum0, reduction);
+    const float dot1 = block_sum(sum1, reduction);
+    if (threadIdx.x == 0) {
+        gates[s] = 2.0f * sigmoid(dot0 / streams);
+        gates[streams + s] = 2.0f * sigmoid(dot1 / streams);
+    }
+}
+
 __global__ void scale_silu(float* values, int n, int streams) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -251,7 +287,7 @@ void qwen4_mix_residual_pair(const Qwen4GatedResidualWeights& w, const Qwen4Gate
     mix_streams_seq<<<dim3((hidden + threads - 1) / threads, 2), threads, 0, stream>>>(
         tmp.normalized, tmp.mix_logits, mixed, nullptr, streams, hidden);
     if (w.inject && injection) {
-        injection_gates_seq<<<dim3(streams, 2), threads, 0, stream>>>(
+        injection_gates_pair<<<streams, threads, 0, stream>>>(
             w.inject, tmp.normalized, injection, streams, features);
     }
 }

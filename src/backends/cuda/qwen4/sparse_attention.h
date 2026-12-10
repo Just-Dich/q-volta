@@ -67,6 +67,10 @@ struct Qwen4SparseScratch {
     int* miss_count = nullptr;     // [1]
     int gathered_capacity = 0;     // capacity of gathered_k/v in token rows
     int max_groups = 0;
+    float* flash_o = nullptr;      // [heads * flash_max_splits * head_dim]
+    float* flash_m = nullptr;      // [heads * flash_max_splits]
+    float* flash_l = nullptr;      // [heads * flash_max_splits]
+    int flash_max_splits = 0;
 };
 
 struct Qwen4SparseSeqScratch {

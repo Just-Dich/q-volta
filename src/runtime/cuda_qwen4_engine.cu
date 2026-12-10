@@ -1477,6 +1477,11 @@ private:
         sparse_tmp_ = {ff(2 * a), ff(k), ff(k), ff((q.index_heads + 1) * q.index_dim),
                        ff(a), ff(q.index_heads * q.index_dim), state_.alloc<int>(selected),
                        ff(size_t(c.n_heads) * selected), ff(a), ff(std::max(h, a) / 32)};
+        constexpr int flash_max_splits = 16;
+        sparse_tmp_.flash_max_splits = flash_max_splits;
+        sparse_tmp_.flash_o = ff(size_t(c.n_heads) * flash_max_splits * c.head_dim);
+        sparse_tmp_.flash_m = ff(size_t(c.n_heads) * flash_max_splits);
+        sparse_tmp_.flash_l = ff(size_t(c.n_heads) * flash_max_splits);
         if (opt_.max_ctx >= 32768 || k_fmt_ != Qwen4KvFmt::Fp16 || v_fmt_ != Qwen4KvFmt::Fp16) {
             const int gather_rows = opt_.mtp ? (2 * selected) : selected;
             sparse_tmp_.gathered_k = state_.alloc<__half>(size_t(gather_rows) * k);

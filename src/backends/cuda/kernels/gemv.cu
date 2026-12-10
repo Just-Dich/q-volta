@@ -223,6 +223,199 @@ __global__ void __launch_bounds__(32) gemv_q_moe_single_k512_kernel(
     }
 }
 
+template <int BITS, int MODE, int CHUNKS>
+__global__ void __launch_bounds__(128) gemv_q_pair_smallk_kernel(
+        QMat W, const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
+        const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1) {
+    __shared__ float sx0[256];
+    __shared__ float sx1[256];
+    __shared__ float ss0[8];
+    __shared__ float ss1[8];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < W.K; i += 128) {
+        sx0[i] = x0[i];
+        sx1[i] = x1[i];
+    }
+    if (tid < CHUNKS) {
+        ss0[tid] = sum0[tid];
+        ss1[tid] = sum1[tid];
+    }
+    __syncthreads();
+
+    constexpr int ROWS = 128 / CHUNKS;
+    const int row = blockIdx.x * ROWS + (tid / CHUNKS);
+    const int c = tid & (CHUNKS - 1);
+    float acc0 = 0.f, acc1 = 0.f;
+    if (row < W.N) {
+        constexpr int GS = 1 + (MODE & 1);
+        const int G = W.K >> (5 + GS);
+        const float rsc = row_rsc<MODE>(W, row);
+        uint32_t w[BITS];
+        const uint32_t* wp = W.q + (size_t(row) * CHUNKS + c) * BITS;
+#pragma unroll
+        for (int b = 0; b < BITS; ++b) w[b] = __ldg(wp + b);
+        float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+        for (int i = 0; i < 32; ++i) {
+            const float quant = u2f(qval<BITS>(w, i));
+            d0 = fmaf(quant, sx0[c * 32 + i], d0);
+            d1 = fmaf(quant, sx1[c * 32 + i], d1);
+        }
+        const float2 sm = load_sm_t<MODE>(W, row, G, c >> GS, rsc);
+        acc0 = fmaf(sm.x, d0, fmaf(sm.y, ss0[c], 0.f));
+        acc1 = fmaf(sm.x, d1, fmaf(sm.y, ss1[c], 0.f));
+    }
+#pragma unroll
+    for (int o = CHUNKS >> 1; o > 0; o >>= 1) {
+        acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
+        acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
+    }
+    if (c == 0 && row < W.N) {
+        y0[row] = acc0;
+        y1[row] = acc1;
+    }
+}
+
+template <int BITS, int R, int MODE>
+__global__ void __launch_bounds__(32) gemv_q_pair_k512_kernel(
+        QMat W, const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
+        const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1) {
+    const int hw = threadIdx.x >> 4;
+    const int sl = threadIdx.x & 15;
+    const int row0 = (int(blockIdx.x) * 2 + hw) * R;
+    constexpr int GS = 1 + (MODE & 1);
+    constexpr int C = 16;
+    constexpr int G = C >> GS;
+
+    float xv0[32], xv1[32];
+    const float4* xp0 = reinterpret_cast<const float4*>(x0 + sl * 32);
+    const float4* xp1 = reinterpret_cast<const float4*>(x1 + sl * 32);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const float4 f0 = __ldg(xp0 + v);
+        xv0[4 * v] = f0.x; xv0[4 * v + 1] = f0.y; xv0[4 * v + 2] = f0.z; xv0[4 * v + 3] = f0.w;
+        const float4 f1 = __ldg(xp1 + v);
+        xv1[4 * v] = f1.x; xv1[4 * v + 1] = f1.y; xv1[4 * v + 2] = f1.z; xv1[4 * v + 3] = f1.w;
+    }
+    const float xs0 = __ldg(sum0 + sl);
+    const float xs1 = __ldg(sum1 + sl);
+
+    float acc0[R] = {}, acc1[R] = {};
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row < W.N) {
+            const float rsc = row_rsc<MODE>(W, row);
+            uint32_t w[BITS];
+            const uint32_t* wp = W.q + (size_t(row) * C + sl) * BITS;
+#pragma unroll
+            for (int b = 0; b < BITS; ++b) w[b] = __ldg(wp + b);
+            float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const float quant = u2f(qval<BITS>(w, i));
+                d0 = fmaf(quant, xv0[i], d0);
+                d1 = fmaf(quant, xv1[i], d1);
+            }
+            const float2 sm = load_sm_t<MODE>(W, row, G, sl >> GS, rsc);
+            acc0[r] = fmaf(sm.x, d0, fmaf(sm.y, xs0, 0.f));
+            acc1[r] = fmaf(sm.x, d1, fmaf(sm.y, xs1, 0.f));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v0 = acc0[r], v1 = acc1[r];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            v0 += __shfl_xor_sync(0xffffffffu, v0, o);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, o);
+        }
+        const int row = row0 + r;
+        if (sl == 0 && row < W.N) {
+            y0[row] = v0;
+            y1[row] = v1;
+        }
+    }
+}
+
+template <int BITS, int R, int MODE>
+__global__ void __launch_bounds__(32) gemv_q_moe_pair_k512_kernel(
+        QMat W_base, const int* __restrict__ task_indices, const int* __restrict__ task_exp,
+        const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
+        const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1,
+        int x_stride_t, int sum_stride_t) {
+    const int t = task_indices ? task_indices[blockIdx.y] : int(blockIdx.y);
+    if (t < 0) return;
+    const int exp = task_exp[t];
+    if (exp < 0) return;
+    const int hw = threadIdx.x >> 4;
+    const int sl = threadIdx.x & 15;
+    const int row0 = (int(blockIdx.x) * 2 + hw) * R;
+    const size_t row_off = size_t(exp) * W_base.N;
+    constexpr int GS = 1 + (MODE & 1);
+    constexpr int C = 16;
+    constexpr int G = C >> GS;
+    W_base.q += row_off * C * BITS;
+    W_base.sm += row_off * G;
+
+    const float* x0_t = x0 + size_t(t) * x_stride_t;
+    const float* s0_t = sum0 + size_t(t) * sum_stride_t;
+    float* y0_t = y0 + size_t(t) * W_base.N;
+    const float* x1_t = x1 + size_t(t) * x_stride_t;
+    const float* s1_t = sum1 + size_t(t) * sum_stride_t;
+    float* y1_t = y1 + size_t(t) * W_base.N;
+
+    float xv0[32], xv1[32];
+    const float4* xp0 = reinterpret_cast<const float4*>(x0_t + sl * 32);
+    const float4* xp1 = reinterpret_cast<const float4*>(x1_t + sl * 32);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const float4 f0 = __ldg(xp0 + v);
+        xv0[4 * v] = f0.x; xv0[4 * v + 1] = f0.y; xv0[4 * v + 2] = f0.z; xv0[4 * v + 3] = f0.w;
+        const float4 f1 = __ldg(xp1 + v);
+        xv1[4 * v] = f1.x; xv1[4 * v + 1] = f1.y; xv1[4 * v + 2] = f1.z; xv1[4 * v + 3] = f1.w;
+    }
+    const float xs0 = __ldg(s0_t + sl);
+    const float xs1 = __ldg(s1_t + sl);
+
+    float acc0[R] = {}, acc1[R] = {};
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row < W_base.N) {
+            uint32_t w[BITS];
+            const uint32_t* wp = W_base.q + (size_t(row) * C + sl) * BITS;
+#pragma unroll
+            for (int b = 0; b < BITS; ++b) w[b] = __ldg(wp + b);
+            float d0 = 0.f, d1 = 0.f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                const float quant = u2f(qval<BITS>(w, i));
+                d0 = fmaf(quant, xv0[i], d0);
+                d1 = fmaf(quant, xv1[i], d1);
+            }
+            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, 0.f);
+            acc0[r] = fmaf(sm.x, d0, fmaf(sm.y, xs0, 0.f));
+            acc1[r] = fmaf(sm.x, d1, fmaf(sm.y, xs1, 0.f));
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v0 = acc0[r], v1 = acc1[r];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            v0 += __shfl_xor_sync(0xffffffffu, v0, o);
+            v1 += __shfl_xor_sync(0xffffffffu, v1, o);
+        }
+        const int row = row0 + r;
+        if (sl == 0 && row < W_base.N) {
+            y0_t[row] = v0;
+            y1_t[row] = v1;
+        }
+    }
+}
+
 template <int BITS, int R, int WARPS, int MODE>
 __global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_pair_kernel(
         QMat W_base, const int* __restrict__ task_indices, const int* __restrict__ task_exp,
@@ -299,6 +492,22 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
 template <int BITS, int MODE>
 static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, float* y0,
                              const float* x1, const float* sum1, float* y1, cudaStream_t s) {
+    if (w.K == 64 && MODE == 0) {
+        gemv_q_pair_smallk_kernel<BITS, MODE, 2><<<(w.N + 63) / 64, 128, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
+        return;
+    }
+    if (w.K == 128) {
+        gemv_q_pair_smallk_kernel<BITS, MODE, 4><<<(w.N + 31) / 32, 128, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
+        return;
+    }
+    if (w.K == 256) {
+        gemv_q_pair_smallk_kernel<BITS, MODE, 8><<<(w.N + 15) / 16, 128, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
+        return;
+    }
+    if (w.K == 512) {
+        gemv_q_pair_k512_kernel<BITS, 2, MODE><<<(w.N + 3) / 4, 32, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
+        return;
+    }
     constexpr int R = 4;
     const int blocks = (w.N + R - 1) / R;
     if (w.K <= 1024) {
@@ -398,6 +607,13 @@ static void launch_moe_pair_mode(const QMat& W_base, const int* task_indices, co
                                  const float* x0, const float* sum0, float* y0,
                                  const float* x1, const float* sum1, float* y1,
                                  int x_stride_t, int sum_stride_t, cudaStream_t s) {
+    if (W_base.K == 512) {
+        constexpr int R2 = 2;
+        const dim3 grid((W_base.N + 2 * R2 - 1) / (2 * R2), max_tasks);
+        gemv_q_moe_pair_k512_kernel<BITS, R2, MODE><<<grid, 32, 0, s>>>(
+            W_base, task_indices, task_exp, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+        return;
+    }
     constexpr int R = 4;
     const dim3 grid((W_base.N + R - 1) / R, max_tasks);
     if (W_base.K <= 1024) {

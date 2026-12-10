@@ -1101,10 +1101,10 @@ int main() try {
             uint32_t* d_q = nullptr;
             __half2* d_sm = nullptr;
         };
-        auto make_qmat3 = [&](const std::vector<float>& vals, int rows, int cols, int group = 64) {
+        auto make_qmat = [&](const std::vector<float>& vals, int rows, int cols, int bits = 3, int group = 64) {
             const int chunks = cols / 32;
             const int groups = cols / group;
-            const int bits = 3;
+            const float qmax_f = float((1 << bits) - 1);
             std::vector<uint32_t> q(size_t(rows) * chunks * bits, 0);
             std::vector<__half2> sm(size_t(rows) * groups);
             for (int r = 0; r < rows; ++r) {
@@ -1112,7 +1112,7 @@ int main() try {
                     const float* src = vals.data() + size_t(r) * cols + g * group;
                     float mn = src[0], mx = src[0];
                     for (int i = 1; i < group; ++i) { mn = std::min(mn, src[i]); mx = std::max(mx, src[i]); }
-                    __half s16 = __float2half((mx - mn) / 7.0f);
+                    __half s16 = __float2half((mx - mn) / qmax_f);
                     __half m16 = __float2half(mn);
                     float sf = __half2float(s16);
                     if (sf <= 0.0f) { sf = 1.0f; s16 = __float2half(1.0f); }
@@ -1122,10 +1122,14 @@ int main() try {
                         const int k = g * group + i;
                         const int c = k >> 5;
                         const int idx = k & 31;
-                        int qv = std::clamp(int(std::lround((src[i] - mf) / sf)), 0, 7);
+                        int qv = std::clamp(int(std::lround((src[i] - mf) / sf)), 0, (1 << bits) - 1);
                         uint32_t* w = q.data() + (size_t(r) * chunks + c) * bits;
-                        w[idx & 1] |= uint32_t(qv & 3) << (2 * (idx >> 1));
-                        w[2] |= uint32_t((qv >> 2) & 1) << idx;
+                        if (bits == 3) {
+                            w[idx & 1] |= uint32_t(qv & 3) << (2 * (idx >> 1));
+                            w[2] |= uint32_t((qv >> 2) & 1) << idx;
+                        } else if (bits == 4) {
+                            w[idx & 3] |= uint32_t(qv & 15) << (4 * (idx >> 2));
+                        }
                     }
                 }
             }
@@ -1139,13 +1143,13 @@ int main() try {
         // 1) MoE K=512, inter=512, experts=16, topk=4 (single & pair, normalize_topk true & false)
         {
             constexpr int H = 512, I = 512, E = 16, K = 4, SW = 512;
-            auto gu_pq = make_qmat3(rand_vec(size_t(E) * 2 * I * H, 0.1f), 2 * I, H);
+            auto gu_pq = make_qmat(rand_vec(size_t(E) * 2 * I * H, 0.1f), E * 2 * I, H, 3);
             gu_pq.mat.N = 2 * I;
-            auto dn_pq = make_qmat3(rand_vec(size_t(E) * H * I, 0.1f), H, I);
+            auto dn_pq = make_qmat(rand_vec(size_t(E) * H * I, 0.1f), E * H, I, 3);
             dn_pq.mat.N = H;
-            auto sg_pq = make_qmat3(rand_vec(size_t(SW) * H, 0.1f), SW, H);
-            auto su_pq = make_qmat3(rand_vec(size_t(SW) * H, 0.1f), SW, H);
-            auto sd_pq = make_qmat3(rand_vec(size_t(H) * SW, 0.1f), H, SW);
+            auto sg_pq = make_qmat(rand_vec(size_t(SW) * H, 0.1f), SW, H, 3);
+            auto su_pq = make_qmat(rand_vec(size_t(SW) * H, 0.1f), SW, H, 3);
+            auto sd_pq = make_qmat(rand_vec(size_t(H) * SW, 0.1f), H, SW, 3);
 
             auto r_w = rand_vec(size_t(E) * H, 0.25f);
             // Force exact tie between expert 1 and expert 5 weights to check deterministic tie-break
@@ -1228,19 +1232,19 @@ int main() try {
             cudaFree(gpu.as0); cudaFree(gpu.as1); cudaFree(gpu.dn0); cudaFree(gpu.dn1); cudaFree(gpu.shared_dn);
         }
 
-        // 2) Sparse attention kv_width=512 (vec uint4 int8_4 gather) + RadixSort(32,64) tied-score group order
+        // 2) Sparse attention kv_width=512 (vec uint4 int8_4 gather) + Split-K Flash-Decoding (count > 64) + RadixSort(32,64)
         {
             constexpr int H = 512, HEADS = 8, KVH = 4, HD = 128, KV_W = KVH * HD; // 512
-            constexpr int IH = 4, ID = 128, GRP = 4, BUD = 8, CAP = 32;
+            constexpr int IH = 4, ID = 128, GRP = 4, BUD = 256, CAP = 320;
             const int MAX_G = CAP / GRP;
             const int SEL_N = BUD + GRP - 1;
             const qv::cuda::Qwen4SparseConfig spc{HEADS, KVH, HD, IH, ID, GRP, BUD, 64, 10000.f, 1e-6f};
 
-            auto q_pq = make_qmat3(rand_vec(size_t(HEADS * 2 * HD) * H, 0.1f), HEADS * 2 * HD, H);
-            auto k_pq = make_qmat3(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H);
-            auto v_pq = make_qmat3(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H);
-            auto iqk_pq = make_qmat3(rand_vec(size_t((IH + 1) * ID) * H, 0.1f), (IH + 1) * ID, H);
-            auto out_pq = make_qmat3(rand_vec(size_t(H) * (HEADS * HD), 0.1f), H, HEADS * HD);
+            auto q_pq = make_qmat(rand_vec(size_t(HEADS * 2 * HD) * H, 0.1f), HEADS * 2 * HD, H, 3);
+            auto k_pq = make_qmat(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H, 3);
+            auto v_pq = make_qmat(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H, 3);
+            auto iqk_pq = make_qmat(rand_vec(size_t((IH + 1) * ID) * H, 0.1f), (IH + 1) * ID, H, 3);
+            auto out_pq = make_qmat(rand_vec(size_t(H) * (HEADS * HD), 0.1f), H, HEADS * HD, 3);
             std::vector<float> ones_hd(HD, 1.0f), ones_id(ID, 1.0f);
             float* d_qs = static_cast<float*>(upload_bytes(ones_hd.data(), HD * sizeof(float)));
             float* d_ks = static_cast<float*>(upload_bytes(ones_hd.data(), HD * sizeof(float)));
@@ -1291,26 +1295,33 @@ int main() try {
                 cudaMalloc(&t.t1_gather_idx, size_t(SEL_N) * sizeof(int));
                 cudaMalloc(&t.miss_src_ids, size_t(SEL_N) * sizeof(int));
                 cudaMalloc(&t.miss_count, sizeof(int));
+                t.flash_max_splits = 16;
+                cudaMalloc(&t.flash_o, size_t(HEADS) * t.flash_max_splits * HD * sizeof(float));
+                cudaMalloc(&t.flash_m, size_t(HEADS) * t.flash_max_splits * sizeof(float));
+                cudaMalloc(&t.flash_l, size_t(HEADS) * t.flash_max_splits * sizeof(float));
                 return t;
             };
             auto sc1 = alloc_sp_scratch(1);
             auto sc2 = alloc_sp_scratch(2);
 
-            auto in_all = rand_vec(size_t(18) * H, 0.4f);
+            auto in_all = rand_vec(size_t(266) * H, 0.4f);
             float* d_in_all = static_cast<float*>(upload_bytes(in_all.data(), in_all.size() * sizeof(float)));
             float *d_out1 = nullptr, *d_out2 = nullptr, *d_snap = nullptr;
             cudaMalloc(&d_out1, size_t(2) * H * sizeof(float));
             cudaMalloc(&d_out2, size_t(2) * H * sizeof(float));
             cudaMalloc(&d_snap, size_t(ID) * sizeof(float));
 
-            // First 16 tokens populate 4 groups (> keep=2), then compare pair(16,17) vs two steps
-            for (int p = 0; p < 16; ++p) {
-                qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(p) * H, d_out1, p, stream);
-                qv::cuda::qwen4_sparse_attention(spc, spw, st_pair, sc1, d_in_all + size_t(p) * H, d_out2, p, stream);
+            // Populate 66 groups (> keep=64, count=257..258 -> splits=5), then compare non-flash single vs flash pair
+            for (int p = 0; p < 264; ++p) {
+                qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(p) * H, d_out1, p, stream, true);
+                qv::cuda::qwen4_sparse_attention(spc, spw, st_pair, sc1, d_in_all + size_t(p) * H, d_out2, p, stream, true);
             }
-            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(16) * H, d_out1, 16, stream);
-            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(17) * H, d_out1 + H, 17, stream);
-            qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_pair, sc1, sc2, d_in_all + size_t(16) * H, d_out2, d_snap, 16, stream);
+            float* saved_flash_o = sc1.flash_o;
+            sc1.flash_o = nullptr; // force 2-pass reference for st_ref
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(264) * H, d_out1, 264, stream);
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(265) * H, d_out1 + H, 265, stream);
+            sc1.flash_o = saved_flash_o; // enable Split-K Flash-Decoding (splits=5) for st_pair
+            qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_pair, sc1, sc2, d_in_all + size_t(264) * H, d_out2, d_snap, 264, stream);
             cudaStreamSynchronize(stream);
 
             std::vector<float> sp_ref_h(2 * H), sp_pair_h(2 * H);
@@ -1318,11 +1329,12 @@ int main() try {
             cudaMemcpy(sp_pair_h.data(), d_out2, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
             double sp_diff = 0.0;
             for (int i = 0; i < 2 * H; ++i) sp_diff = std::max(sp_diff, std::abs(double(sp_ref_h[i]) - double(sp_pair_h[i])));
-            check_cond("Sparse pair kv_width=512 int8_4 vec gather parity", sp_diff <= 1e-4);
+            std::printf("    Sparse Flash(splits=5) vs 2-pass max_diff=%.3e\n", sp_diff);
+            check_cond("Sparse pair kv_width=512 int8_4 vec gather & Flash parity", sp_diff <= 1e-4);
 
-            // Explicit tied-score test: zero out index_keys so all groups score 0.0f -> must pick groups 0, 1 (0..7)
+            // Explicit tied-score test: zero out index_keys so all groups score 0.0f -> must pick groups 0..63 (0..255)
             cudaMemsetAsync(st_ref.index_keys, 0, size_t(MAX_G) * ID * sizeof(float), stream);
-            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(18 - 2) * H, d_out1, 16, stream);
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(264) * H, d_out1, 264, stream);
             cudaStreamSynchronize(stream);
             std::vector<int> sel_h(BUD);
             cudaMemcpy(sel_h.data(), sc1.selected, size_t(BUD) * sizeof(int), cudaMemcpyDeviceToHost);
@@ -1342,6 +1354,7 @@ int main() try {
                 cudaFree(t.gathered_k); cudaFree(t.gathered_v); cudaFree(t.group_ranks);
                 cudaFree(t.sorted_group_ranks); cudaFree(t.sort_workspace);
                 cudaFree(t.group_slot); cudaFree(t.t1_gather_idx); cudaFree(t.miss_src_ids); cudaFree(t.miss_count);
+                cudaFree(t.flash_o); cudaFree(t.flash_m); cudaFree(t.flash_l);
             };
             free_sp_state(st_ref); free_sp_state(st_pair);
             free_sp_scratch(sc1); free_sp_scratch(sc2);
@@ -1349,6 +1362,34 @@ int main() try {
             cudaFree(v_pq.d_q); cudaFree(v_pq.d_sm); cudaFree(iqk_pq.d_q); cudaFree(iqk_pq.d_sm);
             cudaFree(out_pq.d_q); cudaFree(out_pq.d_sm); cudaFree(d_qs); cudaFree(d_ks); cudaFree(d_iqs); cudaFree(d_iks);
             cudaFree(d_in_all); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_snap);
+        }
+
+        // 3) Direct gemv_q_pair bit-exact check for K in {64, 128, 256, 512}
+        for (int K : {64, 128, 256, 512}) {
+            for (int bits : {3, 4}) {
+                constexpr int N = 71; // non-multiple-of-4 rows to test tail bounds
+                auto pq = make_qmat(rand_vec(size_t(N) * K, 0.2f), N, K, bits, 64);
+                auto xh = rand_vec(2 * K, 0.5f);
+                float* d_x = static_cast<float*>(upload_bytes(xh.data(), xh.size() * sizeof(float)));
+                float *d_s = nullptr, *d_yr = nullptr, *d_yp = nullptr;
+                cudaMalloc(&d_s, 2 * size_t(K / 32) * sizeof(float));
+                cudaMalloc(&d_yr, 2 * size_t(N) * sizeof(float));
+                cudaMalloc(&d_yp, 2 * size_t(N) * sizeof(float));
+                qv::cuda::xsum32(d_x, d_s, 2 * K, stream);
+                qv::cuda::gemv_q(pq.mat, d_x, d_s, d_yr, nullptr, stream);
+                qv::cuda::gemv_q(pq.mat, d_x + K, d_s + K / 32, d_yr + N, nullptr, stream);
+                qv::cuda::gemv_q_pair(pq.mat, d_x, d_s, d_yp, d_x + K, d_s + K / 32, d_yp + N, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<float> hr(2 * N), hp(2 * N);
+                cudaMemcpy(hr.data(), d_yr, 2 * size_t(N) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp.data(), d_yp, 2 * size_t(N) * sizeof(float), cudaMemcpyDeviceToHost);
+                double diff = 0.0;
+                for (int i = 0; i < 2 * N; ++i) diff = std::max(diff, std::abs(double(hr[i]) - double(hp[i])));
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "gemv_q_pair K=%d b%d bit-exact == gemv_q", K, bits);
+                check_cond(msg, diff == 0.0);
+                cudaFree(pq.d_q); cudaFree(pq.d_sm); cudaFree(d_x); cudaFree(d_s); cudaFree(d_yr); cudaFree(d_yp);
+            }
         }
 
         cudaStreamDestroy(stream);

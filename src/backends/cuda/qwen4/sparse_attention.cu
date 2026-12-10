@@ -763,6 +763,158 @@ void combine_tokens_h(float* scores, const __half* values, const int* ids,
     combine_tokens_impl<true><<<c.heads, 256, 0, stream>>>(scores, values, ids, projected_q, mixed_h, c, count);
 }
 
+__global__ void qsa_flash_split_kernel(const float* __restrict__ q, const __half* __restrict__ keys,
+                                         const __half* __restrict__ values, const int* __restrict__ ids,
+                                         float* __restrict__ part_o, float* __restrict__ part_m,
+                                         float* __restrict__ part_l, Qwen4SparseConfig c, int count) {
+    __shared__ float sq[256];
+    __shared__ float tile_s[8];
+    __shared__ int tile_tok[8];
+
+    const int head = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int splits = gridDim.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid < c.head_dim) {
+        sq[tid] = q[size_t(head) * c.head_dim + tid] * rsqrtf(float(c.head_dim));
+    }
+    __syncthreads();
+
+    const int per = (count + splits - 1) / splits;
+    const int i_beg = sp * per;
+    const int i_end = min(count, i_beg + per);
+    const int kv = head / (c.heads / c.kv_heads);
+    const size_t kv_stride = size_t(c.kv_heads) * c.head_dim;
+
+    float m = -INFINITY;
+    float l = 0.0f;
+    float acc = 0.0f;
+
+    for (int base = i_beg; base < i_end; base += 8) {
+        const int n_tile = min(8, i_end - base);
+        if (warp < n_tile) {
+            const int token = ids ? ids[base + warp] : (base + warp);
+            const __half* key = keys + size_t(token) * kv_stride + size_t(kv) * c.head_dim;
+            float dot = 0.0f;
+            if ((c.head_dim & 3) == 0 && (reinterpret_cast<uintptr_t>(key) & 7) == 0) {
+                const uint2* k4 = reinterpret_cast<const uint2*>(key);
+                const int hd4 = c.head_dim >> 2;
+                for (int i = lane; i < hd4; i += 32) {
+                    const uint2 p = __ldg(k4 + i);
+                    const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&p.x));
+                    const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&p.y));
+                    const int d0 = i * 4;
+                    dot = fmaf(sq[d0], a.x, fmaf(sq[d0 + 1], a.y, fmaf(sq[d0 + 2], b.x, fmaf(sq[d0 + 3], b.y, dot))));
+                }
+            } else if ((c.head_dim & 1) == 0 && (reinterpret_cast<uintptr_t>(key) & 3) == 0) {
+                const __half2* k2 = reinterpret_cast<const __half2*>(key);
+                const int hd2 = c.head_dim >> 1;
+                for (int i = lane; i < hd2; i += 32) {
+                    const float2 a = __half22float2(__ldg(k2 + i));
+                    const int d0 = i * 2;
+                    dot = fmaf(sq[d0], a.x, fmaf(sq[d0 + 1], a.y, dot));
+                }
+            } else {
+                for (int i = lane; i < c.head_dim; i += 32) {
+                    dot += sq[i] * __half2float(__ldg(key + i));
+                }
+            }
+            dot = warp_sum(dot);
+            if (lane == 0) {
+                tile_s[warp] = dot;
+                tile_tok[warp] = token;
+            }
+        }
+        __syncthreads();
+
+        if (tid < c.head_dim) {
+            float tile_max = m;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                if (w < n_tile) tile_max = fmaxf(tile_max, tile_s[w]);
+            }
+            const float scale_old = (m > -INFINITY) ? expf(m - tile_max) : 0.0f;
+            acc *= scale_old;
+            l *= scale_old;
+            const size_t v_base = size_t(kv) * c.head_dim + tid;
+            for (int w = 0; w < n_tile; ++w) {
+                const float p = expf(tile_s[w] - tile_max);
+                l += p;
+                acc = fmaf(p, __half2float(__ldg(&values[size_t(tile_tok[w]) * kv_stride + v_base])), acc);
+            }
+            m = tile_max;
+        }
+        __syncthreads();
+    }
+
+    const size_t part_idx = size_t(head) * splits + sp;
+    if (tid < c.head_dim) {
+        part_o[part_idx * c.head_dim + tid] = acc;
+    }
+    if (tid == 0) {
+        part_m[part_idx] = m;
+        part_l[part_idx] = l;
+    }
+}
+
+template <bool TO_HALF>
+__global__ void qsa_flash_reduce_kernel(const float* __restrict__ part_o, const float* __restrict__ part_m,
+                                        const float* __restrict__ part_l, const float* __restrict__ projected_q,
+                                        void* __restrict__ mixed_raw, Qwen4SparseConfig c, int splits) {
+    const int head = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= c.head_dim) return;
+    const size_t base = size_t(head) * splits;
+    float max_m = -INFINITY;
+    for (int sp = 0; sp < splits; ++sp) {
+        max_m = fmaxf(max_m, part_m[base + sp]);
+    }
+    float sum_l = 0.0f;
+    float acc = 0.0f;
+    for (int sp = 0; sp < splits; ++sp) {
+        const float ms = part_m[base + sp];
+        const float w = (ms > -INFINITY) ? expf(ms - max_m) : 0.0f;
+        sum_l += part_l[base + sp] * w;
+        acc = fmaf(part_o[(base + sp) * c.head_dim + d], w, acc);
+    }
+    const float gate = projected_q[(2 * head + 1) * c.head_dim + d];
+    const float val = ((sum_l > 0.0f) ? (acc / sum_l) : 0.0f) / (1.0f + expf(-gate));
+    const size_t dst = size_t(head) * c.head_dim + d;
+    if constexpr (TO_HALF) {
+        reinterpret_cast<__half*>(mixed_raw)[dst] = __float2half_rn(fminf(fmaxf(val, -65504.0f), 65504.0f));
+    } else {
+        reinterpret_cast<float*>(mixed_raw)[dst] = val;
+    }
+}
+
+void launch_flash_sparse_attn(const float* q_norm, const __half* keys, const __half* values,
+                              const int* ids, const float* q_proj, void* mixed_out,
+                              Qwen4SparseConfig c, int count, const Qwen4SparseScratch& tmp,
+                              bool to_half, cudaStream_t stream) {
+    if (tmp.flash_o && tmp.flash_m && tmp.flash_l && tmp.flash_max_splits > 0 && c.head_dim <= 256) {
+        const int splits = (count <= 64) ? 1 : std::min(tmp.flash_max_splits, (count + 63) / 64);
+        qsa_flash_split_kernel<<<dim3(c.heads, splits), 256, 0, stream>>>(
+            q_norm, keys, values, ids, tmp.flash_o, tmp.flash_m, tmp.flash_l, c, count);
+        if (to_half) {
+            qsa_flash_reduce_kernel<true><<<c.heads, 256, 0, stream>>>(
+                tmp.flash_o, tmp.flash_m, tmp.flash_l, q_proj, mixed_out, c, splits);
+        } else {
+            qsa_flash_reduce_kernel<false><<<c.heads, 256, 0, stream>>>(
+                tmp.flash_o, tmp.flash_m, tmp.flash_l, q_proj, mixed_out, c, splits);
+        }
+        return;
+    }
+    launch_score_tokens(q_norm, keys, ids, tmp.logits, c, count, stream);
+    if (to_half) {
+        combine_tokens_h(tmp.logits, values, ids, q_proj, reinterpret_cast<__half*>(mixed_out), c, count, stream);
+    } else {
+        combine_tokens_f(tmp.logits, values, ids, q_proj, reinterpret_cast<float*>(mixed_out), c, count, stream);
+    }
+}
+
 void attend_sparse_token(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
                        const Qwen4SparseState& state, const Qwen4SparseScratch& tmp,
                        const float* q_proj, const float* q_norm, const float* index_qk,
@@ -803,8 +955,7 @@ void attend_sparse_token(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w
         values = reinterpret_cast<const __half*>(state.v);
     }
     if (e_gather) QV_CUDA_CHECK(cudaEventRecord(e_gather, stream));
-    launch_score_tokens(q_norm, keys, ids, tmp.logits, c, count, stream);
-    combine_tokens_f(tmp.logits, values, ids, q_proj, mixed_out, c, count, stream);
+    launch_flash_sparse_attn(q_norm, keys, values, ids, q_proj, mixed_out, c, count, tmp, false, stream);
 }
 
 } // namespace
@@ -944,8 +1095,8 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                              single_tmp.gathered_v + size_t(pos) * kv_width,
                              1, kv_width, state.k_fmt, state.v_fmt, stream);
             if (sub_prof && sub_prof->e_gather1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_gather1, stream));
-            launch_score_tokens(qnorm_t, single_tmp.gathered_k, nullptr, single_tmp.logits, c, count1, stream);
-            combine_tokens_f(single_tmp.logits, single_tmp.gathered_v, nullptr, q_t, mixed_t, c, count1, stream);
+            launch_flash_sparse_attn(qnorm_t, single_tmp.gathered_k, single_tmp.gathered_v, nullptr,
+                                     q_t, mixed_t, c, count1, single_tmp, false, stream);
             if (sub_prof && sub_prof->e_attn1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_attn1, stream));
         } else if (long_dedup) {
             normalize_projected<<<c.index_heads, threads, 0, stream>>>(
@@ -971,10 +1122,8 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                              single_tmp.gathered_k, single_tmp.gathered_v, count1, kv_width,
                              state.k_fmt, state.v_fmt, stream, single_tmp.miss_count, count0);
             if (sub_prof && sub_prof->e_gather1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_gather1, stream));
-            launch_score_tokens(qnorm_t, single_tmp.gathered_k, single_tmp.t1_gather_idx,
-                                single_tmp.logits, c, count1, stream);
-            combine_tokens_f(single_tmp.logits, single_tmp.gathered_v, single_tmp.t1_gather_idx,
-                             q_t, mixed_t, c, count1, stream);
+            launch_flash_sparse_attn(qnorm_t, single_tmp.gathered_k, single_tmp.gathered_v, single_tmp.t1_gather_idx,
+                                     q_t, mixed_t, c, count1, single_tmp, false, stream);
             unmark_selected_groups_from_ids<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
                 single_tmp.selected, single_tmp.group_slot, keep, c.group);
             if (sub_prof && sub_prof->e_attn1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_attn1, stream));
@@ -1075,10 +1224,9 @@ void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, c
             keys = reinterpret_cast<const __half*>(state.k);
             values = reinterpret_cast<const __half*>(state.v);
         }
-        score_tokens<<<dim3(count, c.heads), threads, 0, stream>>>(
-            tmp.q_norm + size_t(t) * a, keys, ids, single_tmp.logits, c, count);
-        combine_tokens_h(single_tmp.logits, values, ids, tmp.q + size_t(t) * 2 * a,
-                         tmp.mixed_h + size_t(t) * a, c, count, stream);
+        launch_flash_sparse_attn(tmp.q_norm + size_t(t) * a, keys, values, ids,
+                                 tmp.q + size_t(t) * 2 * a, tmp.mixed_h + size_t(t) * a,
+                                 c, count, single_tmp, true, stream);
     }
 
     linear_seq(lp, w.out, tmp.mixed_h, T, output, stream);
