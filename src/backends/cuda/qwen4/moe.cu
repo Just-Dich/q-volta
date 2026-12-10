@@ -817,8 +817,9 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     }
     if (sub_prof && sub_prof->e_exp) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_exp, stream));
 
-    gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
-    gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);
+    gemv_q_pair_dual(w.shared_gate_proj, w.shared_up_proj,
+                     x0, s0, gu0, gu0 + shared_width,
+                     x1, s1, gu1, gu1 + shared_width, stream);
     silu_mul(gu0, gu0 + shared_width, act0, as0, shared_width, stream);
     silu_mul(gu1, gu1 + shared_width, act1, as1, shared_width, stream);
     gemv_q_pair(w.shared_down_proj, act0, as0, dn0, act1, as1, dn1, stream);

@@ -306,6 +306,13 @@ public:
                          (opt_.max_ctx < 32768 || keep_index_on_device_) ? "VRAM" : "host RAM");
         }
         if (prof_enabled_) {
+            const int mix_rank = layers_.empty() ? 0 : layers_[0].attn_mix.down.N;
+            std::fprintf(stderr,
+                         "Qwen4 dims: layers=%zu (sparse=%d lin=%zu) hidden=%d streams=%d mix_rank=%d "
+                         "lin_heads=%d/%d sparse_kv=%dx%d idx=%dx%d budget=%d\n",
+                         layers_.size(), n_sparse_, layers_.size() - size_t(n_sparse_),
+                         c.hidden, q.streams, mix_rank, c.lin_k_heads, c.lin_v_heads,
+                         c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim, q.index_budget);
             const size_t need_events = layers_.size() * 16 + 16;
             prof_events_.resize(need_events, nullptr);
             for (auto& ev : prof_events_) check(cudaEventCreate(&ev));
@@ -1551,8 +1558,11 @@ private:
                           ff(2 * size_t(std::max(h, v) / 32))};
             v_sparse_tmp_ = {ff(2 * size_t(2 * a)), ff(2 * size_t(k)), ff(2 * size_t(k)),
                              ff(2 * size_t((q.index_heads + 1) * q.index_dim)),
-                             ff(2 * size_t(a)), nullptr, nullptr, nullptr,
+                             ff(2 * size_t(a)), ff(q.index_heads * q.index_dim), nullptr, nullptr,
                              ff(2 * size_t(a)), ff(2 * size_t(std::max(h, a) / 32))};
+            if (groups > q.index_budget / q.index_group) {
+                v_sparse_tmp_.group_ranks = state_.alloc<uint64_t>(groups);
+            }
 
             if (ngrams_) {
                 const int row = ngrams_->row_width();
@@ -2323,6 +2333,7 @@ private:
         const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
         const size_t ple_elems = size_t(q.ple_taps - 1) * q.ple_dilation * f;
         size_t lin_i = 0, sp_i = 0, ple_i = 0;
+        bool pending_inject = false;
 
         for (size_t i = 0; i < layers_.size(); ++i) {
             const auto& layer = layers_[i];
@@ -2340,8 +2351,14 @@ private:
                 ++ple_i;
             }
             const size_t l_ple = prof_rec(pc);
-            qwen4_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
-                                    q.streams, h, c.eps, stream);
+            if (pending_inject) {
+                qwen4_inject_and_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_branch_, v_inj_,
+                                                   v_mixed_, v_inj_, q.streams, h, c.eps, stream);
+                pending_inject = false;
+            } else {
+                qwen4_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
+                                        q.streams, h, c.eps, stream);
+            }
             const size_t l_amix = prof_rec(pc);
             size_t q_proj_in = 0, q_idx0 = 0, q_gather0 = 0, q_attn0 = 0, q_idx1 = 0, q_gather1 = 0, q_attn1 = 0;
             if (layer.sparse) {
@@ -2375,10 +2392,8 @@ private:
                 ++lin_i;
             }
             const size_t l_attn = prof_rec(pc);
-            qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
-
-            qwen4_mix_residual_pair(layer.mlp_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
-                                    q.streams, h, c.eps, stream);
+            qwen4_inject_and_mix_residual_pair(layer.mlp_mix, v_mix_tmp_, v_residual_, v_branch_, v_inj_,
+                                               v_mixed_, v_inj_, q.streams, h, c.eps, stream);
             const size_t l_mmix = prof_rec(pc);
             size_t m_route = 0, m_exp = 0;
             cuda::Qwen4MoeSubProf m_sp{};
@@ -2394,7 +2409,11 @@ private:
             qwen4_moe_pair(layer.mlp, v_moe_tmp_, v_mixed_, v_branch_, host_logits_pair_,
                            routes0_, routes1_, q.normalize_topk, stream, m_sp_ptr);
             const size_t l_moe = prof_rec(pc);
-            qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+            if (i + 1 < layers_.size() && layers_[i + 1].ple) {
+                qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+            } else {
+                pending_inject = true;
+            }
             const size_t l_inj = prof_rec(pc);
             if (prof_enabled_) {
                 const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
@@ -2405,8 +2424,13 @@ private:
             }
         }
 
-        qwen4_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_mixed_, nullptr,
-                                q.streams, h, c.eps, stream);
+        if (pending_inject) {
+            qwen4_inject_and_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_branch_, v_inj_,
+                                               v_mixed_, nullptr, q.streams, h, c.eps, stream);
+        } else {
+            qwen4_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_mixed_, nullptr,
+                                    q.streams, h, c.eps, stream);
+        }
         xsum32(v_mixed_, v_mix_tmp_.sums, 2 * h, stream);
         const size_t e_fmix = prof_rec(pc);
         gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,

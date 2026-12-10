@@ -40,6 +40,13 @@ void qwen4_mix_residual_pair(const Qwen4GatedResidualWeights& weights,
                              const float* input, float* mixed, float* injection,
                              int streams, int hidden, float eps, cudaStream_t stream);
 
+// Fused T=2 residual injection (from branch_output * in_injection) followed by residual mix.
+void qwen4_inject_and_mix_residual_pair(const Qwen4GatedResidualWeights& weights,
+                                         const Qwen4GatedResidualScratch& scratch,
+                                         float* residual, const float* branch_output,
+                                         const float* in_injection, float* mixed, float* out_injection,
+                                         int streams, int hidden, float eps, cudaStream_t stream);
+
 // Add a sublayer's output to each residual stream using its injection gate.
 void qwen4_inject_residual(float* residual, const float* output, const float* injection,
                            int streams, int hidden, cudaStream_t stream);

@@ -10,6 +10,12 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
 // Two independent vectors using the same matrix and projection arithmetic per vector.
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream);
+
+// Two independent matrices sharing the same T=2 input vectors (x0/sum0, x1/sum1).
+void gemv_q_pair_dual(const QMat& w0, const QMat& w1,
+                      const float* x0, const float* sum0, float* y0_a, float* y0_b,
+                      const float* x1, const float* sum1, float* y1_a, float* y1_b,
+                      cudaStream_t stream);
 // MoE single-token quantized GEMV across up to max_tasks experts in a single launch.
 // task_indices (optional): [max_tasks] task slots (< 0 skips); task_exp[t] < 0 skips.
 // task_mode == nullptr reads x0/sum0 -> y0; otherwise task_mode[t] == 1 routes to x1/sum1 -> y1.

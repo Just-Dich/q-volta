@@ -314,6 +314,53 @@ __global__ void score_groups(const float* query, const float* keys, uint64_t* ra
     }
 }
 
+__global__ void score_groups_pair(const float* query0, const float* query1, const float* keys,
+                                  uint64_t* ranks0, uint64_t* ranks1, Qwen4SparseConfig c,
+                                  int groups0, int groups1) {
+    const int group = blockIdx.x * index_warps + threadIdx.x / 32;
+    if (group >= groups1) return;
+    const int lane = threadIdx.x % 32;
+    const float* key = keys + size_t(group) * c.index_dim;
+    const bool need0 = group < groups0;
+
+    float combined0 = 0.0f;
+    float combined1 = 0.0f;
+    if (c.index_dim == 128) {
+        const float k0 = key[lane], k1 = key[lane + 32];
+        const float k2 = key[lane + 64], k3 = key[lane + 96];
+        for (int h = 0; h < c.index_heads; ++h) {
+            const float* q1 = query1 + h * 128 + lane;
+            const float dot1 = k0 * q1[0] + k1 * q1[32] + k2 * q1[64] + k3 * q1[96];
+            combined1 += fmaxf(warp_sum(dot1), 0.0f);
+            if (need0) {
+                const float* q0 = query0 + h * 128 + lane;
+                const float dot0 = k0 * q0[0] + k1 * q0[32] + k2 * q0[64] + k3 * q0[96];
+                combined0 += fmaxf(warp_sum(dot0), 0.0f);
+            }
+        }
+    } else {
+        for (int h = 0; h < c.index_heads; ++h) {
+            float dot0 = 0.0f;
+            float dot1 = 0.0f;
+            for (int i = lane; i < c.index_dim; i += 32) {
+                const float kv = key[i];
+                dot1 += query1[h * c.index_dim + i] * kv;
+                if (need0) dot0 += query0[h * c.index_dim + i] * kv;
+            }
+            combined1 += fmaxf(warp_sum(dot1), 0.0f);
+            if (need0) combined0 += fmaxf(warp_sum(dot0), 0.0f);
+        }
+    }
+    if (lane == 0) {
+        const float inv_sq = rsqrtf(float(c.index_dim));
+        const uint32_t tie = UINT32_MAX - uint32_t(group);
+        ranks1[group] = (uint64_t(__float_as_uint(combined1 * inv_sq)) << 32) | tie;
+        if (need0) {
+            ranks0[group] = (uint64_t(__float_as_uint(combined0 * inv_sq)) << 32) | tie;
+        }
+    }
+}
+
 __global__ void expand_selected(const uint64_t* ranks, int* selected, int full_count,
                                 int count, int group_size, int groups) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1036,10 +1083,8 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
     xsum32(input, pair_tmp.sums, 2 * in_k, stream);
     gemv_q_pair(w.q, input, pair_tmp.sums, pair_tmp.q,
                 input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.q + q_n, stream);
-    gemv_q_pair(w.k, input, pair_tmp.sums, pair_tmp.k,
-                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.k + kv_width, stream);
-    gemv_q_pair(w.v, input, pair_tmp.sums, pair_tmp.v,
-                input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.v + kv_width, stream);
+    gemv_q_pair_dual(w.k, w.v, input, pair_tmp.sums, pair_tmp.k, pair_tmp.v,
+                     input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.k + kv_width, pair_tmp.v + kv_width, stream);
     gemv_q_pair(w.index_qk, input, pair_tmp.sums, pair_tmp.index_qk,
                 input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.index_qk + idx_n, stream);
     if (sub_prof && sub_prof->e_proj_in) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_proj_in, stream));
@@ -1055,8 +1100,77 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                             groups0 > keep && groups1 > keep &&
                             groups1 <= single_tmp.max_groups &&
                             single_tmp.gathered_capacity >= count0 + count1;
+    const bool pair_score = long_dedup && pair_tmp.index_q_norm && pair_tmp.group_ranks;
 
-    for (int t = 0; t < 2; ++t) {
+    if (pair_score) {
+        for (int t = 0; t < 2; ++t) {
+            const int pos = pos0 + t;
+            const float* q_t = pair_tmp.q + size_t(t) * q_n;
+            const float* k_t = pair_tmp.k + size_t(t) * kv_width;
+            const float* v_t = pair_tmp.v + size_t(t) * kv_width;
+            const float* iqk_t = pair_tmp.index_qk + size_t(t) * idx_n;
+            float* qnorm_t = pair_tmp.q_norm + size_t(t) * a;
+            float* iq_norm_t = (t == 0) ? single_tmp.index_q_norm : pair_tmp.index_q_norm;
+
+            normalize_projected<<<c.heads, threads, 0, stream>>>(
+                q_t, w.q_scale, 2 * c.head_dim, c.head_dim, c, pos + rope_offset, qnorm_t, nullptr);
+            launch_store_kv_step(c, w, state, k_t, v_t, pos, rope_offset, stream);
+            append_index_key<<<1, threads, 0, stream>>>(
+                iqk_t + c.index_heads * c.index_dim, w.index_k_scale, state.index_sum, state.index_keys, c, pos, rope_offset);
+            if (t == 0 && snap_index_sum) {
+                QV_CUDA_CHECK(cudaMemcpyAsync(snap_index_sum, state.index_sum, size_t(c.index_dim) * sizeof(float),
+                                              cudaMemcpyDeviceToDevice, stream));
+            }
+            normalize_projected<<<c.index_heads, threads, 0, stream>>>(
+                iqk_t, w.index_q_scale, c.index_dim, c.index_dim, c, pos + rope_offset, iq_norm_t, nullptr);
+        }
+        score_groups_pair<<<(groups1 + index_warps - 1) / index_warps, index_threads, 0, stream>>>(
+            single_tmp.index_q_norm, pair_tmp.index_q_norm, state.index_keys,
+            single_tmp.group_ranks, pair_tmp.group_ranks, c, groups0, groups1);
+
+        size_t workspace_bytes = single_tmp.sort_workspace_bytes;
+        QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
+            single_tmp.sort_workspace, workspace_bytes, single_tmp.group_ranks, single_tmp.sorted_group_ranks,
+            groups0, 32, 64, stream));
+        expand_selected<<<(count0 + threads - 1) / threads, threads, 0, stream>>>(
+            single_tmp.sorted_group_ranks, single_tmp.selected, keep * c.group, count0, c.group, groups0);
+        if (sub_prof && sub_prof->e_idx0) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_idx0, stream));
+
+        launch_gather_kv(state.k, state.v, single_tmp.selected, single_tmp.gathered_k, single_tmp.gathered_v,
+                         count0, kv_width, state.k_fmt, state.v_fmt, stream);
+        if (sub_prof && sub_prof->e_gather0) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_gather0, stream));
+        launch_flash_sparse_attn(pair_tmp.q_norm, single_tmp.gathered_k, single_tmp.gathered_v, nullptr,
+                                 pair_tmp.q, pair_tmp.mixed, c, count0, single_tmp, false, stream);
+        mark_selected_groups_from_ids<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+            single_tmp.selected, single_tmp.group_slot, keep, c.group);
+        if (sub_prof && sub_prof->e_attn0) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_attn0, stream));
+
+        workspace_bytes = single_tmp.sort_workspace_bytes;
+        QV_CUDA_CHECK(cub::DeviceRadixSort::SortKeysDescending(
+            single_tmp.sort_workspace, workspace_bytes, pair_tmp.group_ranks, single_tmp.sorted_group_ranks,
+            groups1, 32, 64, stream));
+        QV_CUDA_CHECK(cudaMemsetAsync(single_tmp.miss_count, 0, sizeof(int), stream));
+        diff_selected_t1<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+            single_tmp.sorted_group_ranks, single_tmp.group_slot, single_tmp.t1_gather_idx,
+            single_tmp.miss_src_ids, single_tmp.miss_count, keep, c.group, count0);
+        const int full_count1 = keep * c.group;
+        if (count1 > full_count1) {
+            append_tail_t1<<<1, 32, 0, stream>>>(
+                single_tmp.t1_gather_idx, single_tmp.miss_src_ids, single_tmp.miss_count,
+                full_count1, count1, groups1 * c.group, count0);
+        }
+        if (sub_prof && sub_prof->e_idx1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_idx1, stream));
+        launch_gather_kv(state.k, state.v, single_tmp.miss_src_ids,
+                         single_tmp.gathered_k, single_tmp.gathered_v, count1, kv_width,
+                         state.k_fmt, state.v_fmt, stream, single_tmp.miss_count, count0);
+        if (sub_prof && sub_prof->e_gather1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_gather1, stream));
+        launch_flash_sparse_attn(pair_tmp.q_norm + a, single_tmp.gathered_k, single_tmp.gathered_v,
+                                 single_tmp.t1_gather_idx, pair_tmp.q + q_n, pair_tmp.mixed + a,
+                                 c, count1, single_tmp, false, stream);
+        unmark_selected_groups_from_ids<<<(keep + threads - 1) / threads, threads, 0, stream>>>(
+            single_tmp.selected, single_tmp.group_slot, keep, c.group);
+        if (sub_prof && sub_prof->e_attn1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_attn1, stream));
+    } else for (int t = 0; t < 2; ++t) {
         const int pos = pos0 + t;
         const float* q_t = pair_tmp.q + size_t(t) * q_n;
         const float* k_t = pair_tmp.k + size_t(t) * kv_width;

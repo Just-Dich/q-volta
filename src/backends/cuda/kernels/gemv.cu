@@ -37,9 +37,10 @@ __device__ __forceinline__ void gemv_q_body(QMat W, const float* __restrict__ x,
                                             const float* __restrict__ x1,
                                             const float* __restrict__ xsum1,
                                             float* __restrict__ y1,
-                                            float (*red)[WARPS][R]) {
+                                            float (*red)[WARPS][R],
+                                            int block_x = -1) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = blockIdx.x * R;
+    const int row0 = (block_x >= 0 ? block_x : int(blockIdx.x)) * R;
     const int C = W.K >> 5;
     constexpr int GS = 1 + (MODE & 1);  // log2(group/32)
     const int G = W.K >> (5 + GS);
@@ -457,8 +458,8 @@ static void launch_bits(const QMat& W, const float* x, const float* xsum32, floa
                         GemvCfg cfg, cudaStream_t s) {
 #define QV_CFG(R_, W_) \
     if (cfg.rows == R_ && cfg.warps == W_) return launch_cfg<BITS, R_, W_>(W, x, xsum32, y, res, s);
-    QV_CFG(1, 4) QV_CFG(2, 2) QV_CFG(2, 4) QV_CFG(2, 8) QV_CFG(4, 1) QV_CFG(4, 2) QV_CFG(4, 4) QV_CFG(4, 8)
-    QV_CFG(8, 1) QV_CFG(8, 2) QV_CFG(8, 4) QV_CFG(16, 2) QV_CFG(16, 4)
+    QV_CFG(1, 4) QV_CFG(1, 8) QV_CFG(2, 2) QV_CFG(2, 4) QV_CFG(2, 8) QV_CFG(4, 1) QV_CFG(4, 2) QV_CFG(4, 4)
+    QV_CFG(4, 8) QV_CFG(8, 1) QV_CFG(8, 2) QV_CFG(8, 4) QV_CFG(16, 2) QV_CFG(16, 4)
 #undef QV_CFG
     std::fprintf(stderr, "gemv_q: config rows=%d warps=%d not compiled\n", cfg.rows, cfg.warps);
     std::abort();
@@ -472,6 +473,7 @@ GemvCfg gemv_default_cfg(const QMat& W) {
         std::sscanf(env, "%d,%d", &c.rows, &c.warps);
         return c;
     }
+    if (W.N <= 256 && W.K >= 4096) return GemvCfg{1, 8};
     return GemvCfg{4, 4};
 }
 
@@ -489,9 +491,30 @@ void gemv_q(const QMat& W, const float* x, const float* xsum32, float* y, const 
     }
 }
 
+template <int BITS, int R, int WARPS, int MODE>
+__global__ void __launch_bounds__(WARPS * 32) gemv_q_pair_dual_kernel(
+        QMat w0, QMat w1, int blocks0,
+        const float* __restrict__ x0, const float* __restrict__ sum0,
+        float* __restrict__ y0_a, float* __restrict__ y0_b,
+        const float* __restrict__ x1, const float* __restrict__ sum1,
+        float* __restrict__ y1_a, float* __restrict__ y1_b) {
+    __shared__ float red[2][WARPS][R];
+    const int bx = int(blockIdx.x);
+    const bool second = bx >= blocks0;
+    const QMat W = second ? w1 : w0;
+    float* const y0 = second ? y0_b : y0_a;
+    float* const y1 = second ? y1_b : y1_a;
+    gemv_q_body<BITS, R, WARPS, MODE, 2>(W, x0, sum0, y0, nullptr, x1, sum1, y1,
+                                         WARPS == 1 ? nullptr : red, second ? (bx - blocks0) : bx);
+}
+
 template <int BITS, int MODE>
 static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, float* y0,
-                             const float* x1, const float* sum1, float* y1, cudaStream_t s) {
+                             const float* x1, const float* sum1, float* y1, GemvCfg cfg, cudaStream_t s) {
+    if (cfg.rows == 1 && cfg.warps == 8) {
+        gemv_q_kernel<BITS, 1, 8, MODE, 2><<<w.N, 8 * 32, 0, s>>>(w, x0, sum0, y0, nullptr, x1, sum1, y1);
+        return;
+    }
     if (w.K == 64 && MODE == 0) {
         gemv_q_pair_smallk_kernel<BITS, MODE, 2><<<(w.N + 63) / 64, 128, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
         return;
@@ -521,30 +544,85 @@ static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, 
 
 template <int BITS>
 static void launch_pair_bits(const QMat& w, const float* x0, const float* sum0, float* y0,
-                             const float* x1, const float* sum1, float* y1, cudaStream_t s) {
+                             const float* x1, const float* sum1, float* y1, GemvCfg cfg, cudaStream_t s) {
     if (qmode(w) == 0) {
-        launch_pair_mode<BITS, 0>(w, x0, sum0, y0, x1, sum1, y1, s);
+        launch_pair_mode<BITS, 0>(w, x0, sum0, y0, x1, sum1, y1, cfg, s);
     } else {
-        launch_pair_mode<BITS, 1>(w, x0, sum0, y0, x1, sum1, y1, s);
+        launch_pair_mode<BITS, 1>(w, x0, sum0, y0, x1, sum1, y1, cfg, s);
     }
 }
 
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream) {
     const auto cfg = gemv_default_cfg(w);
-    if (cfg.rows == 4 && cfg.warps == 4 && (qmode(w) == 0 || qmode(w) == 1)) {
+    if (((cfg.rows == 4 && cfg.warps == 4) || (cfg.rows == 1 && cfg.warps == 8)) &&
+        (qmode(w) == 0 || qmode(w) == 1)) {
         switch (w.bits) {
-            case 2: launch_pair_bits<2>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
-            case 3: launch_pair_bits<3>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
-            case 4: launch_pair_bits<4>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
-            case 5: launch_pair_bits<5>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
-            case 6: launch_pair_bits<6>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
-            case 8: launch_pair_bits<8>(w, x0, sum0, y0, x1, sum1, y1, stream); return;
+            case 2: launch_pair_bits<2>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
+            case 3: launch_pair_bits<3>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
+            case 4: launch_pair_bits<4>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
+            case 5: launch_pair_bits<5>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
+            case 6: launch_pair_bits<6>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
+            case 8: launch_pair_bits<8>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
             default: break;
         }
     }
     gemv_q(w, x0, sum0, y0, nullptr, stream, cfg);
     gemv_q(w, x1, sum1, y1, nullptr, stream, cfg);
+}
+
+template <int BITS, int MODE>
+static void launch_pair_dual_mode(const QMat& w0, const QMat& w1,
+                                  const float* x0, const float* sum0, float* y0_a, float* y0_b,
+                                  const float* x1, const float* sum1, float* y1_a, float* y1_b,
+                                  cudaStream_t s) {
+    constexpr int R = 4;
+    const int blocks0 = (w0.N + R - 1) / R;
+    const int blocks = blocks0 + (w1.N + R - 1) / R;
+    if (w0.K <= 1024) {
+        gemv_q_pair_dual_kernel<BITS, R, 1, MODE><<<blocks, 1 * 32, 0, s>>>(
+            w0, w1, blocks0, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b);
+    } else if (w0.K <= 2048) {
+        gemv_q_pair_dual_kernel<BITS, R, 2, MODE><<<blocks, 2 * 32, 0, s>>>(
+            w0, w1, blocks0, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b);
+    } else {
+        gemv_q_pair_dual_kernel<BITS, R, 4, MODE><<<blocks, 4 * 32, 0, s>>>(
+            w0, w1, blocks0, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b);
+    }
+}
+
+template <int BITS>
+static void launch_pair_dual_bits(const QMat& w0, const QMat& w1,
+                                  const float* x0, const float* sum0, float* y0_a, float* y0_b,
+                                  const float* x1, const float* sum1, float* y1_a, float* y1_b,
+                                  cudaStream_t s) {
+    if (qmode(w0) == 0) {
+        launch_pair_dual_mode<BITS, 0>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s);
+    } else {
+        launch_pair_dual_mode<BITS, 1>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s);
+    }
+}
+
+void gemv_q_pair_dual(const QMat& w0, const QMat& w1,
+                      const float* x0, const float* sum0, float* y0_a, float* y0_b,
+                      const float* x1, const float* sum1, float* y1_a, float* y1_b,
+                      cudaStream_t stream) {
+    const auto cfg0 = gemv_default_cfg(w0), cfg1 = gemv_default_cfg(w1);
+    if (w0.bits == w1.bits && qmode(w0) == qmode(w1) && (qmode(w0) == 0 || qmode(w0) == 1) &&
+        cfg0.rows == 4 && cfg0.warps == 4 && cfg1.rows == 4 && cfg1.warps == 4 &&
+        w0.K == w1.K && w0.K > 512) {
+        switch (w0.bits) {
+            case 2: launch_pair_dual_bits<2>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            case 3: launch_pair_dual_bits<3>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            case 4: launch_pair_dual_bits<4>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            case 5: launch_pair_dual_bits<5>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            case 6: launch_pair_dual_bits<6>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            case 8: launch_pair_dual_bits<8>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, stream); return;
+            default: break;
+        }
+    }
+    gemv_q_pair(w0, x0, sum0, y0_a, x1, sum1, y1_a, stream);
+    gemv_q_pair(w1, x0, sum0, y0_b, x1, sum1, y1_b, stream);
 }
 
 template <int BITS, int MODE>

@@ -51,10 +51,8 @@ void qwen4_linear_attention_pair(const Qwen4LinearAttentionWeights& w,
     }
 
     xsum32(input, tmp.sums, 2 * hidden, stream);
-    gemv_q_pair(w.qkv, input, tmp.sums, tmp.qkv,
-                input + hidden, tmp.sums + hidden / 32, tmp.qkv + w.qkv.N, stream);
-    gemv_q_pair(w.z, input, tmp.sums, tmp.z,
-                input + hidden, tmp.sums + hidden / 32, tmp.z + value_width, stream);
+    gemv_q_pair_dual(w.qkv, w.z, input, tmp.sums, tmp.qkv, tmp.z,
+                     input + hidden, tmp.sums + hidden / 32, tmp.qkv + w.qkv.N, tmp.z + value_width, stream);
     gemv_f16_dual(w.alpha, w.beta, input, tmp.alpha, tmp.beta, stream, 2);
 
     // Tokens 0 & 1 fused in registers (snapshot after t=0 written to snap_conv / snap_rec)

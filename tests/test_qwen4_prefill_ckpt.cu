@@ -1,4 +1,5 @@
 #include "qv/engine.h"
+#include "../src/backends/cuda/qwen4/gated_residual.h"
 #include "../src/backends/cuda/qwen4/moe.h"
 #include "../src/backends/cuda/qwen4/sparse_attention.h"
 
@@ -1269,6 +1270,7 @@ int main() try {
             };
             auto st_ref = alloc_sp_state();
             auto st_pair = alloc_sp_state();
+            auto st_pair_null = alloc_sp_state();
 
             auto alloc_sp_scratch = [&](int tok_m) {
                 qv::cuda::Qwen4SparseScratch t{};
@@ -1316,6 +1318,10 @@ int main() try {
                 qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(p) * H, d_out1, p, stream, true);
                 qv::cuda::qwen4_sparse_attention(spc, spw, st_pair, sc1, d_in_all + size_t(p) * H, d_out2, p, stream, true);
             }
+            cudaMemcpyAsync(st_pair_null.k, st_pair.k, size_t(CAP) * k_row_b, cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(st_pair_null.v, st_pair.v, size_t(CAP) * v_row_b, cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(st_pair_null.index_keys, st_pair.index_keys, size_t(MAX_G) * ID * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(st_pair_null.index_sum, st_pair.index_sum, size_t(ID) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
             float* saved_flash_o = sc1.flash_o;
             sc1.flash_o = nullptr; // force 2-pass reference for st_ref
             qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(264) * H, d_out1, 264, stream);
@@ -1324,13 +1330,24 @@ int main() try {
             qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_pair, sc1, sc2, d_in_all + size_t(264) * H, d_out2, d_snap, 264, stream);
             cudaStreamSynchronize(stream);
 
-            std::vector<float> sp_ref_h(2 * H), sp_pair_h(2 * H);
+            std::vector<float> sp_ref_h(2 * H), sp_pair_h(2 * H), sp_null_h(2 * H);
             cudaMemcpy(sp_ref_h.data(), d_out1, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
             cudaMemcpy(sp_pair_h.data(), d_out2, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
-            double sp_diff = 0.0;
-            for (int i = 0; i < 2 * H; ++i) sp_diff = std::max(sp_diff, std::abs(double(sp_ref_h[i]) - double(sp_pair_h[i])));
-            std::printf("    Sparse Flash(splits=5) vs 2-pass max_diff=%.3e\n", sp_diff);
+            auto sc2_null = sc2;
+            sc2_null.index_q_norm = nullptr;
+            sc2_null.group_ranks = nullptr;
+            qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_pair_null, sc1, sc2_null, d_in_all + size_t(264) * H, d_out1, d_snap, 264, stream);
+            cudaStreamSynchronize(stream);
+            cudaMemcpy(sp_null_h.data(), d_out1, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
+            double sp_diff = 0.0, sp_pair_score_diff = 0.0;
+            for (int i = 0; i < 2 * H; ++i) {
+                sp_diff = std::max(sp_diff, std::abs(double(sp_ref_h[i]) - double(sp_pair_h[i])));
+                sp_pair_score_diff = std::max(sp_pair_score_diff, std::abs(double(sp_pair_h[i]) - double(sp_null_h[i])));
+            }
+            std::printf("    Sparse Flash(splits=5) vs 2-pass max_diff=%.3e, score_groups_pair diff=%.3e\n",
+                        sp_diff, sp_pair_score_diff);
             check_cond("Sparse pair kv_width=512 int8_4 vec gather & Flash parity", sp_diff <= 1e-4);
+            check_cond("Sparse score_groups_pair bit-exact == score_groups", sp_pair_score_diff == 0.0);
 
             // Explicit tied-score test: zero out index_keys so all groups score 0.0f -> must pick groups 0..63 (0..255)
             cudaMemsetAsync(st_ref.index_keys, 0, size_t(MAX_G) * ID * sizeof(float), stream);
@@ -1356,7 +1373,7 @@ int main() try {
                 cudaFree(t.group_slot); cudaFree(t.t1_gather_idx); cudaFree(t.miss_src_ids); cudaFree(t.miss_count);
                 cudaFree(t.flash_o); cudaFree(t.flash_m); cudaFree(t.flash_l);
             };
-            free_sp_state(st_ref); free_sp_state(st_pair);
+            free_sp_state(st_ref); free_sp_state(st_pair); free_sp_state(st_pair_null);
             free_sp_scratch(sc1); free_sp_scratch(sc2);
             cudaFree(q_pq.d_q); cudaFree(q_pq.d_sm); cudaFree(k_pq.d_q); cudaFree(k_pq.d_sm);
             cudaFree(v_pq.d_q); cudaFree(v_pq.d_sm); cudaFree(iqk_pq.d_q); cudaFree(iqk_pq.d_sm);
@@ -1390,6 +1407,125 @@ int main() try {
                 check_cond(msg, diff == 0.0);
                 cudaFree(pq.d_q); cudaFree(pq.d_sm); cudaFree(d_x); cudaFree(d_s); cudaFree(d_yr); cudaFree(d_yp);
             }
+        }
+
+        // 4) Tall-skinny {1, 8} gemv_q_pair (N=64, K=4096) & gemv_q_pair_dual (K=2048) bit-exact == gemv_q
+        {
+            constexpr int N = 64, K = 4096;
+            for (int bits : {3, 4}) {
+                auto pq = make_qmat(rand_vec(size_t(N) * K, 0.2f), N, K, bits, 64);
+                auto xh = rand_vec(2 * K, 0.5f);
+                float* d_x = static_cast<float*>(upload_bytes(xh.data(), xh.size() * sizeof(float)));
+                float *d_s = nullptr, *d_yr = nullptr, *d_yp = nullptr;
+                cudaMalloc(&d_s, 2 * size_t(K / 32) * sizeof(float));
+                cudaMalloc(&d_yr, 2 * size_t(N) * sizeof(float));
+                cudaMalloc(&d_yp, 2 * size_t(N) * sizeof(float));
+                qv::cuda::xsum32(d_x, d_s, 2 * K, stream);
+                qv::cuda::gemv_q(pq.mat, d_x, d_s, d_yr, nullptr, stream);
+                qv::cuda::gemv_q(pq.mat, d_x + K, d_s + K / 32, d_yr + N, nullptr, stream);
+                qv::cuda::gemv_q_pair(pq.mat, d_x, d_s, d_yp, d_x + K, d_s + K / 32, d_yp + N, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<float> hr(2 * N), hp(2 * N);
+                cudaMemcpy(hr.data(), d_yr, 2 * size_t(N) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp.data(), d_yp, 2 * size_t(N) * sizeof(float), cudaMemcpyDeviceToHost);
+                double diff = 0.0;
+                for (int i = 0; i < 2 * N; ++i) diff = std::max(diff, std::abs(double(hr[i]) - double(hp[i])));
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "gemv_q_pair {1,8} N=%d K=%d b%d bit-exact == gemv_q", N, K, bits);
+                check_cond(msg, diff == 0.0);
+                cudaFree(pq.d_q); cudaFree(pq.d_sm); cudaFree(d_x); cudaFree(d_s); cudaFree(d_yr); cudaFree(d_yp);
+            }
+        }
+        {
+            constexpr int N0 = 512, N1 = 256, K = 2048;
+            for (int bits : {3, 4}) {
+                auto pq0 = make_qmat(rand_vec(size_t(N0) * K, 0.2f), N0, K, bits, 64);
+                auto pq1 = make_qmat(rand_vec(size_t(N1) * K, 0.2f), N1, K, bits, 64);
+                auto xh = rand_vec(2 * K, 0.5f);
+                float* d_x = static_cast<float*>(upload_bytes(xh.data(), xh.size() * sizeof(float)));
+                float *d_s = nullptr, *d_yr0 = nullptr, *d_yr1 = nullptr, *d_yp0 = nullptr, *d_yp1 = nullptr;
+                cudaMalloc(&d_s, 2 * size_t(K / 32) * sizeof(float));
+                cudaMalloc(&d_yr0, 2 * size_t(N0) * sizeof(float));
+                cudaMalloc(&d_yr1, 2 * size_t(N1) * sizeof(float));
+                cudaMalloc(&d_yp0, 2 * size_t(N0) * sizeof(float));
+                cudaMalloc(&d_yp1, 2 * size_t(N1) * sizeof(float));
+                qv::cuda::xsum32(d_x, d_s, 2 * K, stream);
+                qv::cuda::gemv_q(pq0.mat, d_x, d_s, d_yr0, nullptr, stream);
+                qv::cuda::gemv_q(pq0.mat, d_x + K, d_s + K / 32, d_yr0 + N0, nullptr, stream);
+                qv::cuda::gemv_q(pq1.mat, d_x, d_s, d_yr1, nullptr, stream);
+                qv::cuda::gemv_q(pq1.mat, d_x + K, d_s + K / 32, d_yr1 + N1, nullptr, stream);
+                qv::cuda::gemv_q_pair_dual(pq0.mat, pq1.mat, d_x, d_s, d_yp0, d_yp1,
+                                           d_x + K, d_s + K / 32, d_yp0 + N0, d_yp1 + N1, stream);
+                cudaStreamSynchronize(stream);
+                std::vector<float> hr0(2 * N0), hp0(2 * N0), hr1(2 * N1), hp1(2 * N1);
+                cudaMemcpy(hr0.data(), d_yr0, 2 * size_t(N0) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp0.data(), d_yp0, 2 * size_t(N0) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hr1.data(), d_yr1, 2 * size_t(N1) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(hp1.data(), d_yp1, 2 * size_t(N1) * sizeof(float), cudaMemcpyDeviceToHost);
+                double diff = 0.0;
+                for (int i = 0; i < 2 * N0; ++i) diff = std::max(diff, std::abs(double(hr0[i]) - double(hp0[i])));
+                for (int i = 0; i < 2 * N1; ++i) diff = std::max(diff, std::abs(double(hr1[i]) - double(hp1[i])));
+                char msg[96];
+                std::snprintf(msg, sizeof(msg), "gemv_q_pair_dual K=%d b%d bit-exact == gemv_q", K, bits);
+                check_cond(msg, diff == 0.0);
+                cudaFree(pq0.d_q); cudaFree(pq0.d_sm); cudaFree(pq1.d_q); cudaFree(pq1.d_sm);
+                cudaFree(d_x); cudaFree(d_s); cudaFree(d_yr0); cudaFree(d_yr1); cudaFree(d_yp0); cudaFree(d_yp1);
+            }
+        }
+
+        // 5) qwen4_inject_and_mix_residual_pair bit-exact == inject_residual_seq + mix_residual_pair
+        {
+            constexpr int S = 4, H = 128, F = S * H, MR = 64;
+            auto dn_pq = make_qmat(rand_vec(size_t(MR) * F, 0.1f), MR, F, 4, 64);
+            auto up_pq = make_qmat(rand_vec(size_t(F) * MR, 0.1f), F, MR, 4, 64);
+            float* d_nw = static_cast<float*>(upload_bytes(rand_vec(F, 1.0f).data(), size_t(F) * sizeof(float)));
+            float* d_iw = static_cast<float*>(upload_bytes(rand_vec(size_t(S) * F, 0.1f).data(), size_t(S) * F * sizeof(float)));
+            const qv::cuda::Qwen4GatedResidualWeights gw{d_nw, dn_pq.mat, up_pq.mat, d_iw};
+
+            qv::cuda::Qwen4GatedResidualScratch gs{};
+            cudaMalloc(&gs.normalized, 2 * size_t(F) * sizeof(float));
+            cudaMalloc(&gs.lowrank, 2 * size_t(MR) * sizeof(float));
+            cudaMalloc(&gs.mix_logits, 2 * size_t(F) * sizeof(float));
+            cudaMalloc(&gs.sums, 2 * size_t(std::max(F, MR) / 32) * sizeof(float));
+
+            auto res_h = rand_vec(2 * F, 0.5f);
+            auto br_h = rand_vec(2 * H, 0.3f);
+            auto inj_h = rand_vec(2 * S, 0.4f);
+            float* d_res_ref = static_cast<float*>(upload_bytes(res_h.data(), res_h.size() * sizeof(float)));
+            float* d_res_fused = static_cast<float*>(upload_bytes(res_h.data(), res_h.size() * sizeof(float)));
+            float* d_br = static_cast<float*>(upload_bytes(br_h.data(), br_h.size() * sizeof(float)));
+            float* d_inj_in = static_cast<float*>(upload_bytes(inj_h.data(), inj_h.size() * sizeof(float)));
+            float *d_mix_ref = nullptr, *d_mix_fused = nullptr, *d_inj_ref = nullptr, *d_inj_fused = nullptr;
+            cudaMalloc(&d_mix_ref, 2 * size_t(H) * sizeof(float));
+            cudaMalloc(&d_mix_fused, 2 * size_t(H) * sizeof(float));
+            cudaMalloc(&d_inj_ref, 2 * size_t(S) * sizeof(float));
+            cudaMalloc(&d_inj_fused, 2 * size_t(S) * sizeof(float));
+
+            qv::cuda::qwen4_inject_residual_seq(d_res_ref, d_br, d_inj_in, 2, S, H, stream);
+            qv::cuda::qwen4_mix_residual_pair(gw, gs, d_res_ref, d_mix_ref, d_inj_ref, S, H, 1e-6f, stream);
+            cudaMemcpyAsync(d_inj_fused, d_inj_in, 2 * size_t(S) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            qv::cuda::qwen4_inject_and_mix_residual_pair(gw, gs, d_res_fused, d_br, d_inj_fused,
+                                                       d_mix_fused, d_inj_fused, S, H, 1e-6f, stream);
+            cudaStreamSynchronize(stream);
+
+            std::vector<float> r0(2 * F), r1(2 * F), m0(2 * H), m1(2 * H), i0(2 * S), i1(2 * S);
+            cudaMemcpy(r0.data(), d_res_ref, 2 * size_t(F) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(r1.data(), d_res_fused, 2 * size_t(F) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(m0.data(), d_mix_ref, 2 * size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(m1.data(), d_mix_fused, 2 * size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(i0.data(), d_inj_ref, 2 * size_t(S) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(i1.data(), d_inj_fused, 2 * size_t(S) * sizeof(float), cudaMemcpyDeviceToHost);
+            double max_d = 0.0;
+            for (int i = 0; i < 2 * F; ++i) max_d = std::max(max_d, std::abs(double(r0[i]) - double(r1[i])));
+            for (int i = 0; i < 2 * H; ++i) max_d = std::max(max_d, std::abs(double(m0[i]) - double(m1[i])));
+            for (int i = 0; i < 2 * S; ++i) max_d = std::max(max_d, std::abs(double(i0[i]) - double(i1[i])));
+            check_cond("qwen4_inject_and_mix_residual_pair bit-exact == inject+mix", max_d == 0.0);
+
+            cudaFree(dn_pq.d_q); cudaFree(dn_pq.d_sm); cudaFree(up_pq.d_q); cudaFree(up_pq.d_sm);
+            cudaFree(d_nw); cudaFree(d_iw); cudaFree(gs.normalized); cudaFree(gs.lowrank);
+            cudaFree(gs.mix_logits); cudaFree(gs.sums);
+            cudaFree(d_res_ref); cudaFree(d_res_fused); cudaFree(d_br); cudaFree(d_inj_in);
+            cudaFree(d_mix_ref); cudaFree(d_mix_fused); cudaFree(d_inj_ref); cudaFree(d_inj_fused);
         }
 
         cudaStreamDestroy(stream);
