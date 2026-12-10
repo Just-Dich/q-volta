@@ -39,6 +39,8 @@ struct Qwen4MoeGpuRoute {
     int max_tasks = 0;            // >= topk (T=1) or 2*topk (T=2)
     int* task_exp = nullptr;      // [max_tasks]
     int* task_mode = nullptr;     // [max_tasks] (0=t0, 1=t1, 2=pair)
+    int* pair_tasks = nullptr;    // [topk] task indices with mode == 2 (-1 padded)
+    int* single_tasks = nullptr;  // [max_tasks] task indices with mode == 0 or 1 (-1 padded)
     float* task_w0 = nullptr;     // [max_tasks]
     float* task_w1 = nullptr;     // [max_tasks]
     float* shared_scale = nullptr;// [2]
@@ -51,6 +53,11 @@ struct Qwen4MoeGpuRoute {
     float* dn0 = nullptr;         // [max_tasks * hidden]
     float* dn1 = nullptr;         // [max_tasks * hidden] (null for T=1 only)
     float* shared_dn = nullptr;   // [2 * hidden]
+};
+
+struct Qwen4MoeSubProf {
+    cudaEvent_t e_route = nullptr;
+    cudaEvent_t e_exp = nullptr;
 };
 
 struct Qwen4MoeScratch {
@@ -98,7 +105,8 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
 void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
                     const float* input, float* output, std::span<float> host_logits_pair,
                     std::span<Qwen4ExpertRoute> routes0, std::span<Qwen4ExpertRoute> routes1,
-                    bool normalize_topk, cudaStream_t stream);
+                    bool normalize_topk, cudaStream_t stream,
+                    const Qwen4MoeSubProf* sub_prof = nullptr);
 
 void qwen4_moe_seq(LinearPrefill& lp, const Qwen4MoeWeights& w,
                    const Qwen4MoeSeqScratch& tmp,

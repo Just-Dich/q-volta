@@ -57,14 +57,27 @@ __global__ void scatter_add_rows(float* output, const float* down, const int* to
     }
 }
 
-__global__ void moe_logits(const float* router, const float* shared, const float* input,
-                           float* logits, int hidden, int experts) {
+__global__ void moe_logits(const float* __restrict__ router, const float* __restrict__ shared,
+                           const float* __restrict__ input, float* __restrict__ logits,
+                           int hidden, int experts) {
     __shared__ float reduction[32];
     const int row = blockIdx.x;
-    const float* weights = row == experts ? shared : router + size_t(row) * hidden;
+    const float* weights = (row == experts) ? shared : (router + size_t(row) * hidden);
     float sum = 0.0f;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        sum += weights[i] * input[i];
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(weights) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(input) & 15) == 0) {
+        const float4* w4 = reinterpret_cast<const float4*>(weights);
+        const float4* x4 = reinterpret_cast<const float4*>(input);
+        const int h4 = hidden >> 2;
+        for (int i = threadIdx.x; i < h4; i += blockDim.x) {
+            const float4 wv = __ldg(w4 + i);
+            const float4 xv = __ldg(x4 + i);
+            sum = fmaf(wv.x, xv.x, fmaf(wv.y, xv.y, fmaf(wv.z, xv.z, fmaf(wv.w, xv.w, sum))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            sum += __ldg(weights + i) * __ldg(input + i);
+        }
     }
     const float dot = block_sum(sum, reduction);
     if (threadIdx.x == 0) {
@@ -72,20 +85,41 @@ __global__ void moe_logits(const float* router, const float* shared, const float
     }
 }
 
-__global__ void moe_logits_pair(const float* router, const float* shared, const float* input,
-                                float* logits, int hidden, int experts) {
+__global__ void moe_logits_pair(const float* __restrict__ router, const float* __restrict__ shared,
+                                const float* __restrict__ input, float* __restrict__ logits,
+                                int hidden, int experts) {
     __shared__ float reduction[32];
     const int row = blockIdx.x;
-    const int t = blockIdx.y;
-    const float* weights = row == experts ? shared : router + size_t(row) * hidden;
-    const float* x = input + size_t(t) * hidden;
-    float sum = 0.0f;
-    for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
-        sum += weights[i] * x[i];
+    const float* weights = (row == experts) ? shared : (router + size_t(row) * hidden);
+    const float* x0 = input;
+    const float* x1 = input + hidden;
+    float sum0 = 0.0f;
+    float sum1 = 0.0f;
+    if ((hidden & 3) == 0 && (reinterpret_cast<uintptr_t>(weights) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(x0) & 15) == 0 && (reinterpret_cast<uintptr_t>(x1) & 15) == 0) {
+        const float4* w4 = reinterpret_cast<const float4*>(weights);
+        const float4* x04 = reinterpret_cast<const float4*>(x0);
+        const float4* x14 = reinterpret_cast<const float4*>(x1);
+        const int h4 = hidden >> 2;
+        for (int i = threadIdx.x; i < h4; i += blockDim.x) {
+            const float4 wv = __ldg(w4 + i);
+            const float4 a = __ldg(x04 + i);
+            const float4 b = __ldg(x14 + i);
+            sum0 = fmaf(wv.x, a.x, fmaf(wv.y, a.y, fmaf(wv.z, a.z, fmaf(wv.w, a.w, sum0))));
+            sum1 = fmaf(wv.x, b.x, fmaf(wv.y, b.y, fmaf(wv.z, b.z, fmaf(wv.w, b.w, sum1))));
+        }
+    } else {
+        for (int i = threadIdx.x; i < hidden; i += blockDim.x) {
+            const float wv = __ldg(weights + i);
+            sum0 = fmaf(wv, __ldg(x0 + i), sum0);
+            sum1 = fmaf(wv, __ldg(x1 + i), sum1);
+        }
     }
-    const float dot = block_sum(sum, reduction);
+    const float dot0 = block_sum(sum0, reduction);
+    const float dot1 = block_sum(sum1, reduction);
     if (threadIdx.x == 0) {
-        logits[size_t(t) * (experts + 1) + row] = dot;
+        logits[row] = dot0;
+        logits[size_t(experts + 1) + row] = dot1;
     }
 }
 
@@ -184,7 +218,7 @@ bool can_use_gpu_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     if (!g->task_exp || !g->task_w0 || !g->shared_scale || !g->gu0 || !g->act0 || !g->as0 || !g->dn0 || !g->shared_dn) {
         return false;
     }
-    if (is_pair && (!g->task_mode || !g->task_w1 || !g->gu1 || !g->act1 || !g->as1 || !g->dn1)) {
+    if (is_pair && (!g->task_mode || !g->pair_tasks || !g->single_tasks || !g->task_w1 || !g->gu1 || !g->act1 || !g->as1 || !g->dn1)) {
         return false;
     }
     return true;
@@ -194,130 +228,224 @@ __global__ void qwen4_route_single_kernel(const float* __restrict__ logits, int 
                                           bool normalize_topk, int* __restrict__ task_exp,
                                           float* __restrict__ task_w0, float* __restrict__ shared_scale) {
     __shared__ float sl[512];
-    for (int i = threadIdx.x; i < experts; i += blockDim.x) {
+    __shared__ uint8_t used[512];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    __shared__ int top_e[32];
+    __shared__ float top_v[32];
+    __shared__ float red[32];
+
+    const int tid = threadIdx.x;
+    for (int i = tid; i < experts; i += blockDim.x) {
         sl[i] = logits[i];
+        used[i] = 0;
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    int exps[32];
-    float vals[32];
+
     for (int r = 0; r < topk; ++r) {
-        exps[r] = -1;
-        vals[r] = 0.0f;
-    }
-    for (int i = 0; i < experts; ++i) {
-        const float v = sl[i];
-        int pos = -1;
-        for (int r = 0; r < topk; ++r) {
-            if (exps[r] == -1 || v > vals[r]) { pos = r; break; }
-        }
-        if (pos >= 0) {
-            for (int r = topk - 1; r > pos; --r) {
-                exps[r] = exps[r - 1];
-                vals[r] = vals[r - 1];
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int i = tid; i < experts; i += blockDim.x) {
+            if (!used[i]) {
+                const float v = sl[i];
+                if (bi < 0 || v > bv || (v == bv && i < bi)) {
+                    bv = v;
+                    bi = i;
+                }
             }
-            exps[pos] = i;
-            vals[pos] = v;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                bv = ov;
+                bi = oi;
+            }
+        }
+        if ((tid & 31) == 0) {
+            wv[tid >> 5] = bv;
+            wi[tid >> 5] = bi;
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int nw = blockDim.x >> 5;
+            bv = (tid < nw) ? wv[tid] : -INFINITY;
+            bi = (tid < nw) ? wi[tid] : -1;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if (tid == 0) {
+                top_e[r] = bi;
+                top_v[r] = bv;
+                if (bi >= 0) used[bi] = 1;
+            }
+        }
+        __syncthreads();
+    }
+
+    const float maximum = top_v[0];
+    if (normalize_topk) {
+        if (tid < 32) {
+            const float e = (tid < topk) ? expf(top_v[tid] - maximum) : 0.0f;
+            const float sum = warp_sum(e);
+            if (tid < topk) {
+                task_exp[tid] = top_e[tid];
+                task_w0[tid] = e / sum;
+            }
+        }
+    } else {
+        float ls = 0.0f;
+        for (int i = tid; i < experts; i += blockDim.x) {
+            ls += expf(sl[i] - maximum);
+        }
+        const float sum = block_sum(ls, red);
+        if (tid < topk) {
+            task_exp[tid] = top_e[tid];
+            task_w0[tid] = expf(top_v[tid] - maximum) / sum;
         }
     }
-    const float maximum = vals[0];
-    float sum = 0.0f;
-    for (int r = 0; r < topk; ++r) {
-        vals[r] = expf(vals[r] - maximum);
-        sum += vals[r];
+    if (tid == 0) {
+        shared_scale[0] = 1.0f / (1.0f + expf(-logits[experts]));
     }
-    if (!normalize_topk) {
-        sum = 0.0f;
-        for (int i = 0; i < experts; ++i) sum += expf(sl[i] - maximum);
-    }
-    for (int r = 0; r < topk; ++r) {
-        task_exp[r] = exps[r];
-        task_w0[r] = vals[r] / sum;
-    }
-    shared_scale[0] = 1.0f / (1.0f + expf(-logits[experts]));
 }
 
 __global__ void qwen4_route_pair_kernel(const float* __restrict__ logits, int experts, int topk,
                                         bool normalize_topk, int* __restrict__ task_exp,
-                                        int* __restrict__ task_mode, float* __restrict__ task_w0,
+                                        int* __restrict__ task_mode, int* __restrict__ pair_tasks,
+                                        int* __restrict__ single_tasks, float* __restrict__ task_w0,
                                         float* __restrict__ task_w1, float* __restrict__ shared_scale) {
-    __shared__ float sl0[512];
-    __shared__ float sl1[512];
+    __shared__ float sl[2][512];
+    __shared__ uint8_t used[2][512];
+    __shared__ float wv[8];
+    __shared__ int wi[8];
+    __shared__ int top_e[2][32];
+    __shared__ float top_v[2][32];
+    __shared__ uint8_t matched1[32];
+    __shared__ float red[32];
+
+    const int tid = threadIdx.x;
     const int stride = experts + 1;
-    for (int i = threadIdx.x; i < experts; i += blockDim.x) {
-        sl0[i] = logits[i];
-        sl1[i] = logits[stride + i];
+    for (int i = tid; i < experts; i += blockDim.x) {
+        sl[0][i] = logits[i];
+        sl[1][i] = logits[stride + i];
+        used[0][i] = 0;
+        used[1][i] = 0;
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    auto select_top = [&](const float* sl, int* exps, float* vals) {
+
+    for (int tok = 0; tok < 2; ++tok) {
         for (int r = 0; r < topk; ++r) {
-            exps[r] = -1;
-            vals[r] = 0.0f;
-        }
-        for (int i = 0; i < experts; ++i) {
-            const float v = sl[i];
-            int pos = -1;
-            for (int r = 0; r < topk; ++r) {
-                if (exps[r] == -1 || v > vals[r]) { pos = r; break; }
-            }
-            if (pos >= 0) {
-                for (int r = topk - 1; r > pos; --r) {
-                    exps[r] = exps[r - 1];
-                    vals[r] = vals[r - 1];
+            float bv = -INFINITY;
+            int bi = -1;
+            for (int i = tid; i < experts; i += blockDim.x) {
+                if (!used[tok][i]) {
+                    const float v = sl[tok][i];
+                    if (bi < 0 || v > bv || (v == bv && i < bi)) {
+                        bv = v;
+                        bi = i;
+                    }
                 }
-                exps[pos] = i;
-                vals[pos] = v;
             }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if ((tid & 31) == 0) {
+                wv[tid >> 5] = bv;
+                wi[tid >> 5] = bi;
+            }
+            __syncthreads();
+            if (tid < 32) {
+                const int nw = blockDim.x >> 5;
+                bv = (tid < nw) ? wv[tid] : -INFINITY;
+                bi = (tid < nw) ? wi[tid] : -1;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (oi >= 0 && (bi < 0 || ov > bv || (ov == bv && oi < bi))) {
+                        bv = ov;
+                        bi = oi;
+                    }
+                }
+                if (tid == 0) {
+                    top_e[tok][r] = bi;
+                    top_v[tok][r] = bv;
+                    if (bi >= 0) used[tok][bi] = 1;
+                }
+            }
+            __syncthreads();
         }
-        const float maximum = vals[0];
-        float sum = 0.0f;
-        for (int r = 0; r < topk; ++r) {
-            vals[r] = expf(vals[r] - maximum);
-            sum += vals[r];
-        }
-        if (!normalize_topk) {
-            sum = 0.0f;
-            for (int i = 0; i < experts; ++i) sum += expf(sl[i] - maximum);
-        }
-        for (int r = 0; r < topk; ++r) vals[r] /= sum;
-    };
 
-    int e0[32], e1[32];
-    float w0[32], w1[32];
-    bool matched1[32] = {};
-    select_top(sl0, e0, w0);
-    select_top(sl1, e1, w1);
+        const float maximum = top_v[tok][0];
+        if (normalize_topk) {
+            if (tid < 32) {
+                const float e = (tid < topk) ? expf(top_v[tok][tid] - maximum) : 0.0f;
+                const float sum = warp_sum(e);
+                if (tid < topk) top_v[tok][tid] = e / sum;
+            }
+            __syncthreads();
+        } else {
+            float ls = 0.0f;
+            for (int i = tid; i < experts; i += blockDim.x) {
+                ls += expf(sl[tok][i] - maximum);
+            }
+            const float sum = block_sum(ls, red);
+            if (tid < topk) {
+                top_v[tok][tid] = expf(top_v[tok][tid] - maximum) / sum;
+            }
+            __syncthreads();
+        }
+    }
 
+    if (tid != 0) return;
+    for (int j = 0; j < topk; ++j) matched1[j] = 0;
     int n_tasks = 0;
+    int n_pair = 0;
+    int n_single = 0;
     for (int i = 0; i < topk; ++i) {
+        const int e = top_e[0][i];
         int match_idx = -1;
         for (int j = 0; j < topk; ++j) {
-            if (!matched1[j] && e1[j] == e0[i]) {
+            if (!matched1[j] && top_e[1][j] == e) {
                 match_idx = j;
-                matched1[j] = true;
+                matched1[j] = 1;
                 break;
             }
         }
+        task_exp[n_tasks] = e;
         if (match_idx >= 0) {
-            task_exp[n_tasks] = e0[i];
             task_mode[n_tasks] = 2;
-            task_w0[n_tasks] = w0[i];
-            task_w1[n_tasks] = w1[match_idx];
+            task_w0[n_tasks] = top_v[0][i];
+            task_w1[n_tasks] = top_v[1][match_idx];
+            pair_tasks[n_pair++] = n_tasks;
         } else {
-            task_exp[n_tasks] = e0[i];
             task_mode[n_tasks] = 0;
-            task_w0[n_tasks] = w0[i];
+            task_w0[n_tasks] = top_v[0][i];
             task_w1[n_tasks] = 0.0f;
+            single_tasks[n_single++] = n_tasks;
         }
         ++n_tasks;
     }
     for (int j = 0; j < topk; ++j) {
         if (!matched1[j]) {
-            task_exp[n_tasks] = e1[j];
+            task_exp[n_tasks] = top_e[1][j];
             task_mode[n_tasks] = 1;
             task_w0[n_tasks] = 0.0f;
-            task_w1[n_tasks] = w1[j];
+            task_w1[n_tasks] = top_v[1][j];
+            single_tasks[n_single++] = n_tasks;
             ++n_tasks;
         }
     }
@@ -328,8 +456,25 @@ __global__ void qwen4_route_pair_kernel(const float* __restrict__ logits, int ex
         task_w0[t] = 0.0f;
         task_w1[t] = 0.0f;
     }
+    for (int p = n_pair; p < topk; ++p) pair_tasks[p] = -1;
+    for (int s = n_single; s < max_tasks; ++s) single_tasks[s] = -1;
     shared_scale[0] = 1.0f / (1.0f + expf(-logits[experts]));
     shared_scale[1] = 1.0f / (1.0f + expf(-logits[2 * experts + 1]));
+}
+
+__global__ void silu_mul_pair_kernel(const float* __restrict__ gu0, const float* __restrict__ gu1,
+                                     float* __restrict__ act0, float* __restrict__ as0,
+                                     float* __restrict__ act1, float* __restrict__ as1,
+                                     int width) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) return;
+    const float* gu = (blockIdx.y == 0) ? gu0 : gu1;
+    float* act = (blockIdx.y == 0) ? act0 : act1;
+    float* as = (blockIdx.y == 0) ? as0 : as1;
+    const float v = silu(gu[i]) * gu[width + i];
+    act[i] = v;
+    const float s = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) as[i >> 5] = s;
 }
 
 __global__ void silu_mul_moe_batch_kernel(const int* __restrict__ task_exp, const int* __restrict__ task_mode,
@@ -437,12 +582,12 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
         qwen4_route_single_kernel<<<1, threads, 0, stream>>>(
             tmp.logits, experts, topk, normalize_topk, g.task_exp, g.task_w0, g.shared_scale);
         xsum32(input, tmp.input_sums, hidden, stream);
-        gemv_q_moe_grouped(w.expert_gate_up, g.task_exp, nullptr, topk,
+        gemv_q_moe_single(w.expert_gate_up, nullptr, g.task_exp, nullptr, topk,
                            input, tmp.input_sums, g.gu0,
                            nullptr, nullptr, nullptr, 0, 0, stream);
         silu_mul_moe_batch_kernel<<<dim3((inter + threads - 1) / threads, topk), threads, 0, stream>>>(
             g.task_exp, nullptr, topk, inter, g.gu0, g.act0, g.as0, nullptr, nullptr, nullptr);
-        gemv_q_moe_grouped(w.expert_down, g.task_exp, nullptr, topk,
+        gemv_q_moe_single(w.expert_down, nullptr, g.task_exp, nullptr, topk,
                            g.act0, g.as0, g.dn0,
                            nullptr, nullptr, nullptr, inter, inter >> 5, stream);
         gemv_q(w.shared_gate_proj, input, tmp.input_sums, tmp.gate_up, nullptr, stream,
@@ -513,7 +658,8 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
 void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
                     const float* input, float* output, std::span<float> host_logits_pair,
                     std::span<Qwen4ExpertRoute> routes0, std::span<Qwen4ExpertRoute> routes1,
-                    bool normalize_topk, cudaStream_t stream) {
+                    bool normalize_topk, cudaStream_t stream,
+                    const Qwen4MoeSubProf* sub_prof) {
     if (host_logits_pair.size() < 4 || (host_logits_pair.size() & 1u) != 0) {
         throw std::invalid_argument("Qwen4 router pair scratch size is invalid");
     }
@@ -525,7 +671,7 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     const int experts = int(host_logits_pair.size() / 2) - 1;
     const int blocks = (hidden + threads - 1) / threads;
 
-    moe_logits_pair<<<dim3(experts + 1, 2), threads, 0, stream>>>(
+    moe_logits_pair<<<experts + 1, threads, 0, stream>>>(
         w.router, w.shared_gate, input, tmp.logits, hidden, experts);
     if (can_use_gpu_moe(w, tmp, experts, int(routes0.size()), true)) {
         const auto& g = *tmp.gpu;
@@ -536,14 +682,21 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
         const float* s0 = tmp.input_sums;
         const float* s1 = tmp.input_sums + hidden / 32;
         qwen4_route_pair_kernel<<<1, threads, 0, stream>>>(
-            tmp.logits, experts, topk, normalize_topk, g.task_exp, g.task_mode, g.task_w0, g.task_w1, g.shared_scale);
+            tmp.logits, experts, topk, normalize_topk, g.task_exp, g.task_mode,
+            g.pair_tasks, g.single_tasks, g.task_w0, g.task_w1, g.shared_scale);
         xsum32(input, tmp.input_sums, 2 * hidden, stream);
-        gemv_q_moe_grouped(w.expert_gate_up, g.task_exp, g.task_mode, max_tasks,
-                           x0, s0, g.gu0, x1, s1, g.gu1, 0, 0, stream);
+        if (sub_prof && sub_prof->e_route) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_route, stream));
+        gemv_q_moe_single(w.expert_gate_up, g.single_tasks, g.task_exp, g.task_mode, max_tasks,
+                          x0, s0, g.gu0, x1, s1, g.gu1, 0, 0, stream);
+        gemv_q_moe_pair(w.expert_gate_up, g.pair_tasks, g.task_exp, topk,
+                        x0, s0, g.gu0, x1, s1, g.gu1, 0, 0, stream);
         silu_mul_moe_batch_kernel<<<dim3((inter + threads - 1) / threads, max_tasks * 2), threads, 0, stream>>>(
             g.task_exp, g.task_mode, max_tasks, inter, g.gu0, g.act0, g.as0, g.gu1, g.act1, g.as1);
-        gemv_q_moe_grouped(w.expert_down, g.task_exp, g.task_mode, max_tasks,
-                           g.act0, g.as0, g.dn0, g.act1, g.as1, g.dn1, inter, inter >> 5, stream);
+        gemv_q_moe_single(w.expert_down, g.single_tasks, g.task_exp, g.task_mode, max_tasks,
+                          g.act0, g.as0, g.dn0, g.act1, g.as1, g.dn1, inter, inter >> 5, stream);
+        gemv_q_moe_pair(w.expert_down, g.pair_tasks, g.task_exp, topk,
+                        g.act0, g.as0, g.dn0, g.act1, g.as1, g.dn1, inter, inter >> 5, stream);
+        if (sub_prof && sub_prof->e_exp) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_exp, stream));
         float* gu0 = tmp.gate_up;
         float* gu1 = tmp.gate_up + 2 * ew;
         float* act0 = tmp.activated;
@@ -552,8 +705,8 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
         float* as1 = tmp.act_sums + ew / 32;
         gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
         gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);
-        silu_mul(gu0, gu0 + shared_width, act0, as0, shared_width, stream);
-        silu_mul(gu1, gu1 + shared_width, act1, as1, shared_width, stream);
+        silu_mul_pair_kernel<<<dim3((shared_width + threads - 1) / threads, 2), threads, 0, stream>>>(
+            gu0, gu1, act0, as0, act1, as1, shared_width);
         gemv_q_pair(w.shared_down_proj, act0, as0, g.shared_dn, act1, as1, g.shared_dn + hidden, stream);
         moe_reduce_add_kernel<<<dim3(blocks, 2), threads, 0, stream>>>(
             g.task_exp, g.task_mode, max_tasks, hidden, g.dn0, g.task_w0, g.dn1, g.task_w1, g.shared_dn, g.shared_scale, output);
@@ -562,6 +715,7 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     QV_CUDA_CHECK(cudaMemcpyAsync(host_logits_pair.data(), tmp.logits, host_logits_pair.size_bytes(),
                                   cudaMemcpyDeviceToHost, stream));
     QV_CUDA_CHECK(cudaStreamSynchronize(stream));
+    if (sub_prof && sub_prof->e_route) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_route, stream));
     qwen4_select_experts(host_logits_pair.subspan(0, experts), routes0, normalize_topk);
     qwen4_select_experts(host_logits_pair.subspan(experts + 1, experts), routes1, normalize_topk);
 
@@ -658,6 +812,7 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
             run_task(t, expert_at(w.expert_gate_up, t.expert), expert_at(w.expert_down, t.expert));
         }
     }
+    if (sub_prof && sub_prof->e_exp) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_exp, stream));
 
     gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
     gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);

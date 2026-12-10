@@ -306,7 +306,7 @@ public:
                          (opt_.max_ctx < 32768 || keep_index_on_device_) ? "VRAM" : "host RAM");
         }
         if (prof_enabled_) {
-            const size_t need_events = layers_.size() * 7 + 16;
+            const size_t need_events = layers_.size() * 16 + 16;
             prof_events_.resize(need_events, nullptr);
             for (auto& ev : prof_events_) check(cudaEventCreate(&ev));
         }
@@ -994,6 +994,8 @@ private:
 
     struct LayerProfIdx {
         size_t start = 0, ple = 0, amix = 0, attn = 0, mmix = 0, moe = 0, inj = 0;
+        size_t q_proj_in = 0, q_idx0 = 0, q_gather0 = 0, q_attn0 = 0, q_idx1 = 0, q_gather1 = 0, q_attn1 = 0;
+        size_t m_route = 0, m_exp = 0;
         bool sparse = false, offloaded = false;
     };
     struct ProfStats {
@@ -1001,6 +1003,8 @@ private:
         double wall_ms = 0, verify_wall_ms = 0, propose_ms = 0, sample_ms = 0, commit_ms = 0;
         double embed_ms = 0, ple_ms = 0, mix_ms = 0, lin_ms = 0, sparse_ms = 0;
         double moe_vram_ms = 0, moe_off_ms = 0, lm_head_ms = 0;
+        double qsa_proj_ms = 0, qsa_idx_ms = 0, qsa_gather_ms = 0, qsa_attn_ms = 0;
+        double moe_route_ms = 0, moe_exp_ms = 0, moe_shared_ms = 0;
     };
     bool prof_enabled_ = false;
     std::vector<cudaEvent_t> prof_events_;
@@ -1639,6 +1643,8 @@ private:
             moe_gpu_.shared_dn = ff(size_t(opt_.mtp ? 2 : 1) * h);
             if (opt_.mtp) {
                 moe_gpu_.task_mode = state_.alloc<int>(max_tasks);
+                moe_gpu_.pair_tasks = state_.alloc<int>(q.topk);
+                moe_gpu_.single_tasks = state_.alloc<int>(max_tasks);
                 moe_gpu_.task_w1 = ff(max_tasks);
                 moe_gpu_.gu1 = ff(size_t(max_tasks) * 2 * c.inter);
                 moe_gpu_.act1 = ff(size_t(max_tasks) * c.inter);
@@ -2171,6 +2177,11 @@ private:
         seq.position = pos + 1;
     }
 
+    size_t prof_alloc(size_t& cursor) const {
+        if (!prof_enabled_ || cursor >= prof_events_.size()) return 0;
+        return cursor++;
+    }
+
     size_t prof_rec(size_t& cursor) const {
         if (!prof_enabled_ || cursor >= prof_events_.size()) return 0;
         const size_t id = cursor++;
@@ -2194,11 +2205,25 @@ private:
         for (const auto& lp : prof_layers_) {
             st.ple_ms += prof_elapsed(lp.start, lp.ple);
             st.mix_ms += prof_elapsed(lp.ple, lp.amix);
-            if (lp.sparse) st.sparse_ms += prof_elapsed(lp.amix, lp.attn);
-            else st.lin_ms += prof_elapsed(lp.amix, lp.attn);
+            if (lp.sparse) {
+                st.sparse_ms += prof_elapsed(lp.amix, lp.attn);
+                if (lp.q_attn1 > lp.amix) {
+                    st.qsa_proj_ms += prof_elapsed(lp.amix, lp.q_proj_in) + prof_elapsed(lp.q_attn1, lp.attn);
+                    st.qsa_idx_ms += prof_elapsed(lp.q_proj_in, lp.q_idx0) + prof_elapsed(lp.q_attn0, lp.q_idx1);
+                    st.qsa_gather_ms += prof_elapsed(lp.q_idx0, lp.q_gather0) + prof_elapsed(lp.q_idx1, lp.q_gather1);
+                    st.qsa_attn_ms += prof_elapsed(lp.q_gather0, lp.q_attn0) + prof_elapsed(lp.q_gather1, lp.q_attn1);
+                }
+            } else {
+                st.lin_ms += prof_elapsed(lp.amix, lp.attn);
+            }
             st.mix_ms += prof_elapsed(lp.attn, lp.mmix);
             if (lp.offloaded) st.moe_off_ms += prof_elapsed(lp.mmix, lp.moe);
             else st.moe_vram_ms += prof_elapsed(lp.mmix, lp.moe);
+            if (lp.m_exp > lp.mmix) {
+                st.moe_route_ms += prof_elapsed(lp.mmix, lp.m_route);
+                st.moe_exp_ms += prof_elapsed(lp.m_route, lp.m_exp);
+                st.moe_shared_ms += prof_elapsed(lp.m_exp, lp.moe);
+            }
             st.mix_ms += prof_elapsed(lp.moe, lp.inj);
             tail_anchor = lp.inj;
         }
@@ -2240,6 +2265,12 @@ private:
                          prof_mtp_.sparse_ms * inv, prof_mtp_.moe_vram_ms * inv,
                          prof_mtp_.moe_off_ms * inv, prof_mtp_.lm_head_ms * inv,
                          prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
+            std::fprintf(stderr,
+                         "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f)\n",
+                         prof_mtp_.qsa_proj_ms * inv, prof_mtp_.qsa_idx_ms * inv,
+                         prof_mtp_.qsa_gather_ms * inv, prof_mtp_.qsa_attn_ms * inv,
+                         prof_mtp_.moe_route_ms * inv, prof_mtp_.moe_exp_ms * inv,
+                         prof_mtp_.moe_shared_ms * inv);
             prof_mtp_ = {};
         }
         if (prof_plain_.count >= (force ? 1 : 100)) {
@@ -2307,10 +2338,28 @@ private:
             qwen4_mix_residual_pair(layer.attn_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
                                     q.streams, h, c.eps, stream);
             const size_t l_amix = prof_rec(pc);
+            size_t q_proj_in = 0, q_idx0 = 0, q_gather0 = 0, q_attn0 = 0, q_idx1 = 0, q_gather1 = 0, q_attn1 = 0;
             if (layer.sparse) {
+                cuda::Qwen4SparseSubProf q_sp{};
+                const cuda::Qwen4SparseSubProf* q_sp_ptr = nullptr;
+                if (prof_enabled_) {
+                    q_proj_in = prof_alloc(pc);
+                    q_idx0 = prof_alloc(pc);
+                    q_gather0 = prof_alloc(pc);
+                    q_attn0 = prof_alloc(pc);
+                    q_idx1 = prof_alloc(pc);
+                    q_gather1 = prof_alloc(pc);
+                    q_attn1 = prof_alloc(pc);
+                    if (q_attn1 > l_amix) {
+                        q_sp = {prof_events_[q_proj_in], prof_events_[q_idx0], prof_events_[q_gather0],
+                                prof_events_[q_attn0], prof_events_[q_idx1], prof_events_[q_gather1],
+                                prof_events_[q_attn1]};
+                        q_sp_ptr = &q_sp;
+                    }
+                }
                 qwen4_sparse_attention_pair(sparse_, layer.qsa, cache.qsa, sparse_tmp_, v_sparse_tmp_,
                                             v_mixed_, v_branch_, snap_index_sum_ + sp_i * q.index_dim,
-                                            pos, stream);
+                                            pos, stream, 0, q_sp_ptr);
                 ++sp_i;
             } else {
                 qwen4_linear_attention_pair(layer.linear, v_lin_tmp_, v_mixed_, v_branch_,
@@ -2326,15 +2375,28 @@ private:
             qwen4_mix_residual_pair(layer.mlp_mix, v_mix_tmp_, v_residual_, v_mixed_, v_inj_,
                                     q.streams, h, c.eps, stream);
             const size_t l_mmix = prof_rec(pc);
+            size_t m_route = 0, m_exp = 0;
+            cuda::Qwen4MoeSubProf m_sp{};
+            const cuda::Qwen4MoeSubProf* m_sp_ptr = nullptr;
+            if (prof_enabled_) {
+                m_route = prof_alloc(pc);
+                m_exp = prof_alloc(pc);
+                if (m_exp > l_mmix) {
+                    m_sp = {prof_events_[m_route], prof_events_[m_exp]};
+                    m_sp_ptr = &m_sp;
+                }
+            }
             qwen4_moe_pair(layer.mlp, v_moe_tmp_, v_mixed_, v_branch_, host_logits_pair_,
-                           routes0_, routes1_, q.normalize_topk, stream);
+                           routes0_, routes1_, q.normalize_topk, stream, m_sp_ptr);
             const size_t l_moe = prof_rec(pc);
             qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
             const size_t l_inj = prof_rec(pc);
             if (prof_enabled_) {
                 const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
                                  layer.mlp.host_down_q || layer.mlp.host_down_sm;
-                prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj, layer.sparse, off};
+                prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj,
+                                   q_proj_in, q_idx0, q_gather0, q_attn0, q_idx1, q_gather1, q_attn1,
+                                   m_route, m_exp, layer.sparse, off};
             }
         }
 
@@ -2437,7 +2499,11 @@ private:
             if (p_active) {
                 const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
                                  layer.mlp.host_down_q || layer.mlp.host_down_sm;
-                prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj, layer.sparse, off};
+                LayerProfIdx lp{};
+                lp.start = l_start; lp.ple = l_ple; lp.amix = l_amix; lp.attn = l_attn;
+                lp.mmix = l_mmix; lp.moe = l_moe; lp.inj = l_inj;
+                lp.sparse = layer.sparse; lp.offloaded = off;
+                prof_layers_[i] = lp;
             }
             dump(residual_, features());
         }

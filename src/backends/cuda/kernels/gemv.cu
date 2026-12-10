@@ -91,20 +91,30 @@ __device__ __forceinline__ void gemv_q_body(QMat W, const float* __restrict__ x,
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const float v = warp_sum(acc[token][r]);
-            if (lane == 0) red[token][warp][r] = v;
+            if constexpr (WARPS == 1) {
+                const int row = row0 + r;
+                if (lane == 0 && row < W.N) {
+                    if (token == 0) y[row] = v + (residual ? residual[row] : 0.f);
+                    else y1[row] = v;
+                }
+            } else {
+                if (lane == 0) red[token][warp][r] = v;
+            }
         }
     }
-    __syncthreads();
-    if (threadIdx.x < R) {
-        const int r = threadIdx.x, row = row0 + r;
-        if (row < W.N) {
+    if constexpr (WARPS > 1) {
+        __syncthreads();
+        if (threadIdx.x < R) {
+            const int r = threadIdx.x, row = row0 + r;
+            if (row < W.N) {
 #pragma unroll
-            for (int token = 0; token < NT; ++token) {
-                float v = 0.f;
+                for (int token = 0; token < NT; ++token) {
+                    float v = 0.f;
 #pragma unroll
-                for (int w = 0; w < WARPS; ++w) v += red[token][w][r];
-                if (token == 0) y[row] = v + (residual ? residual[row] : 0.f);
-                else y1[row] = v + 0.f;
+                    for (int w = 0; w < WARPS; ++w) v += red[token][w][r];
+                    if (token == 0) y[row] = v + (residual ? residual[row] : 0.f);
+                    else y1[row] = v;
+                }
             }
         }
     }
@@ -122,16 +132,108 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_q_kernel(QMat W, const float*
 }
 
 template <int BITS, int R, int WARPS, int MODE>
-__global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_grouped_kernel(
-        QMat W_base, const int* __restrict__ task_exp, const int* __restrict__ task_mode,
+__global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_single_kernel(
+        QMat W_base, const int* __restrict__ task_indices, const int* __restrict__ task_exp,
+        const int* __restrict__ task_mode,
+        const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
+        const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1,
+        int x_stride_t, int sum_stride_t) {
+    __shared__ float red[1][WARPS][R];
+    const int t = task_indices ? task_indices[blockIdx.y] : int(blockIdx.y);
+    if (t < 0) return;
+    const int exp = task_exp[t];
+    if (exp < 0) return;
+    const bool use_t1 = (task_mode != nullptr && task_mode[t] == 1);
+    QMat W = W_base;
+    const size_t row_off = size_t(exp) * W.N;
+    constexpr int GS = 1 + (MODE & 1);
+    W.q += row_off * (W.K >> 5) * BITS;
+    W.sm += row_off * (W.K >> (5 + GS));
+    const float* xt = (use_t1 ? x1 : x0) + size_t(t) * x_stride_t;
+    const float* st = (use_t1 ? sum1 : sum0) + size_t(t) * sum_stride_t;
+    float* yt = (use_t1 ? y1 : y0) + size_t(t) * W.N;
+    gemv_q_body<BITS, R, WARPS, MODE, 1>(W, xt, st, yt, nullptr, nullptr, nullptr, nullptr,
+                                         WARPS == 1 ? nullptr : red);
+}
+
+template <int BITS, int R, int MODE>
+__global__ void __launch_bounds__(32) gemv_q_moe_single_k512_kernel(
+        QMat W_base, const int* __restrict__ task_indices, const int* __restrict__ task_exp,
+        const int* __restrict__ task_mode,
+        const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
+        const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1,
+        int x_stride_t, int sum_stride_t) {
+    const int t = task_indices ? task_indices[blockIdx.y] : int(blockIdx.y);
+    if (t < 0) return;
+    const int exp = task_exp[t];
+    if (exp < 0) return;
+    const bool use_t1 = (task_mode != nullptr && task_mode[t] == 1);
+    const int hw = threadIdx.x >> 4;
+    const int sl = threadIdx.x & 15;
+    const int row0 = (int(blockIdx.x) * 2 + hw) * R;
+    const size_t row_off = size_t(exp) * W_base.N;
+    constexpr int GS = 1 + (MODE & 1);
+    constexpr int C = 16;
+    constexpr int G = C >> GS;
+    W_base.q += row_off * C * BITS;
+    W_base.sm += row_off * G;
+    const float* xt = (use_t1 ? x1 : x0) + size_t(t) * x_stride_t;
+    const float* st = (use_t1 ? sum1 : sum0) + size_t(t) * sum_stride_t;
+    float* yt = (use_t1 ? y1 : y0) + size_t(t) * W_base.N;
+
+    float xv[32];
+    const float4* xp = reinterpret_cast<const float4*>(xt + sl * 32);
+#pragma unroll
+    for (int v = 0; v < 8; ++v) {
+        const float4 f = __ldg(xp + v);
+        xv[4 * v] = f.x;
+        xv[4 * v + 1] = f.y;
+        xv[4 * v + 2] = f.z;
+        xv[4 * v + 3] = f.w;
+    }
+    const float xs = __ldg(st + sl);
+
+    float acc[R] = {};
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int row = row0 + r;
+        if (row < W_base.N) {
+            uint32_t w[BITS];
+            const uint32_t* wp = W_base.q + (size_t(row) * C + sl) * BITS;
+#pragma unroll
+            for (int b = 0; b < BITS; ++b) w[b] = __ldg(wp + b);
+            float d = 0.f;
+#pragma unroll
+            for (int i = 0; i < 32; ++i) {
+                d = fmaf(u2f(qval<BITS>(w, i)), xv[i], d);
+            }
+            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, 0.f);
+            acc[r] = fmaf(sm.x, d, sm.y * xs);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+            v += __shfl_xor_sync(0xffffffffu, v, o);
+        }
+        const int row = row0 + r;
+        if (sl == 0 && row < W_base.N) yt[row] = v;
+    }
+}
+
+template <int BITS, int R, int WARPS, int MODE>
+__global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_pair_kernel(
+        QMat W_base, const int* __restrict__ task_indices, const int* __restrict__ task_exp,
         const float* __restrict__ x0, const float* __restrict__ sum0, float* __restrict__ y0,
         const float* __restrict__ x1, const float* __restrict__ sum1, float* __restrict__ y1,
         int x_stride_t, int sum_stride_t) {
     __shared__ float red[2][WARPS][R];
-    const int t = blockIdx.y;
+    const int t = task_indices ? task_indices[blockIdx.y] : int(blockIdx.y);
+    if (t < 0) return;
     const int exp = task_exp[t];
     if (exp < 0) return;
-    const int mode = task_mode ? task_mode[t] : 0;
     QMat W = W_base;
     const size_t row_off = size_t(exp) * W.N;
     constexpr int GS = 1 + (MODE & 1);
@@ -140,19 +242,11 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_grouped_kernel(
     const float* x0_t = x0 + size_t(t) * x_stride_t;
     const float* s0_t = sum0 + size_t(t) * sum_stride_t;
     float* y0_t = y0 + size_t(t) * W.N;
-    if (mode == 2) {
-        const float* x1_t = x1 + size_t(t) * x_stride_t;
-        const float* s1_t = sum1 + size_t(t) * sum_stride_t;
-        float* y1_t = y1 + size_t(t) * W.N;
-        gemv_q_body<BITS, R, WARPS, MODE, 2>(W, x0_t, s0_t, y0_t, nullptr, x1_t, s1_t, y1_t, red);
-    } else if (mode == 0) {
-        gemv_q_body<BITS, R, WARPS, MODE, 1>(W, x0_t, s0_t, y0_t, nullptr, nullptr, nullptr, nullptr, red);
-    } else {
-        const float* x1_t = x1 + size_t(t) * x_stride_t;
-        const float* s1_t = sum1 + size_t(t) * sum_stride_t;
-        float* y1_t = y1 + size_t(t) * W.N;
-        gemv_q_body<BITS, R, WARPS, MODE, 1>(W, x1_t, s1_t, y1_t, nullptr, nullptr, nullptr, nullptr, red);
-    }
+    const float* x1_t = x1 + size_t(t) * x_stride_t;
+    const float* s1_t = sum1 + size_t(t) * sum_stride_t;
+    float* y1_t = y1 + size_t(t) * W.N;
+    gemv_q_body<BITS, R, WARPS, MODE, 2>(W, x0_t, s0_t, y0_t, nullptr, x1_t, s1_t, y1_t,
+                                         WARPS == 1 ? nullptr : red);
 }
 
 template <int BITS, int R, int WARPS>
@@ -245,49 +339,104 @@ void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
 }
 
 template <int BITS, int MODE>
-static void launch_moe_grouped_mode(const QMat& W_base, const int* task_exp, const int* task_mode, int max_tasks,
-                                    const float* x0, const float* sum0, float* y0,
-                                    const float* x1, const float* sum1, float* y1,
-                                    int x_stride_t, int sum_stride_t, cudaStream_t s) {
+static void launch_moe_single_mode(const QMat& W_base, const int* task_indices, const int* task_exp,
+                                   const int* task_mode, int max_tasks,
+                                   const float* x0, const float* sum0, float* y0,
+                                   const float* x1, const float* sum1, float* y1,
+                                   int x_stride_t, int sum_stride_t, cudaStream_t s) {
     constexpr int R = 4;
+    if (W_base.K == 512) {
+        const dim3 grid((W_base.N + 2 * R - 1) / (2 * R), max_tasks);
+        gemv_q_moe_single_k512_kernel<BITS, R, MODE><<<grid, 32, 0, s>>>(
+            W_base, task_indices, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+        return;
+    }
     const dim3 grid((W_base.N + R - 1) / R, max_tasks);
     if (W_base.K <= 1024) {
-        gemv_q_moe_grouped_kernel<BITS, R, 1, MODE><<<grid, 1 * 32, 0, s>>>(
-            W_base, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+        gemv_q_moe_single_kernel<BITS, R, 1, MODE><<<grid, 1 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
     } else if (W_base.K <= 2048) {
-        gemv_q_moe_grouped_kernel<BITS, R, 2, MODE><<<grid, 2 * 32, 0, s>>>(
-            W_base, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+        gemv_q_moe_single_kernel<BITS, R, 2, MODE><<<grid, 2 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
     } else {
-        gemv_q_moe_grouped_kernel<BITS, R, 4, MODE><<<grid, 4 * 32, 0, s>>>(
-            W_base, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+        gemv_q_moe_single_kernel<BITS, R, 4, MODE><<<grid, 4 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, task_mode, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
     }
 }
 
 template <int BITS>
-static void launch_moe_grouped_bits(const QMat& W_base, const int* task_exp, const int* task_mode, int max_tasks,
-                                    const float* x0, const float* sum0, float* y0,
-                                    const float* x1, const float* sum1, float* y1,
-                                    int x_stride_t, int sum_stride_t, cudaStream_t s) {
+static void launch_moe_single_bits(const QMat& W_base, const int* task_indices, const int* task_exp,
+                                   const int* task_mode, int max_tasks,
+                                   const float* x0, const float* sum0, float* y0,
+                                   const float* x1, const float* sum1, float* y1,
+                                   int x_stride_t, int sum_stride_t, cudaStream_t s) {
     if (qmode(W_base) == 0) {
-        launch_moe_grouped_mode<BITS, 0>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+        launch_moe_single_mode<BITS, 0>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
     } else {
-        launch_moe_grouped_mode<BITS, 1>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+        launch_moe_single_mode<BITS, 1>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
     }
 }
 
-void gemv_q_moe_grouped(const QMat& W_base, const int* task_exp, const int* task_mode, int max_tasks,
-                        const float* x0, const float* sum0, float* y0,
-                        const float* x1, const float* sum1, float* y1,
-                        int x_stride_t, int sum_stride_t, cudaStream_t stream) {
+void gemv_q_moe_single(const QMat& W_base, const int* task_indices, const int* task_exp, const int* task_mode, int max_tasks,
+                       const float* x0, const float* sum0, float* y0,
+                       const float* x1, const float* sum1, float* y1,
+                       int x_stride_t, int sum_stride_t, cudaStream_t stream) {
     if (max_tasks <= 0) return;
     switch (W_base.bits) {
-        case 2: launch_moe_grouped_bits<2>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        case 3: launch_moe_grouped_bits<3>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        case 4: launch_moe_grouped_bits<4>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        case 5: launch_moe_grouped_bits<5>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        case 6: launch_moe_grouped_bits<6>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        case 8: launch_moe_grouped_bits<8>(W_base, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
-        default: std::fprintf(stderr, "gemv_q_moe_grouped: unsupported bits %d\n", W_base.bits); std::abort();
+        case 2: launch_moe_single_bits<2>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 3: launch_moe_single_bits<3>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 4: launch_moe_single_bits<4>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 5: launch_moe_single_bits<5>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 6: launch_moe_single_bits<6>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 8: launch_moe_single_bits<8>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        default: std::fprintf(stderr, "gemv_q_moe_single: unsupported bits %d\n", W_base.bits); std::abort();
+    }
+}
+
+template <int BITS, int MODE>
+static void launch_moe_pair_mode(const QMat& W_base, const int* task_indices, const int* task_exp, int max_tasks,
+                                 const float* x0, const float* sum0, float* y0,
+                                 const float* x1, const float* sum1, float* y1,
+                                 int x_stride_t, int sum_stride_t, cudaStream_t s) {
+    constexpr int R = 4;
+    const dim3 grid((W_base.N + R - 1) / R, max_tasks);
+    if (W_base.K <= 1024) {
+        gemv_q_moe_pair_kernel<BITS, R, 1, MODE><<<grid, 1 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+    } else if (W_base.K <= 2048) {
+        gemv_q_moe_pair_kernel<BITS, R, 2, MODE><<<grid, 2 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+    } else {
+        gemv_q_moe_pair_kernel<BITS, R, 4, MODE><<<grid, 4 * 32, 0, s>>>(
+            W_base, task_indices, task_exp, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t);
+    }
+}
+
+template <int BITS>
+static void launch_moe_pair_bits(const QMat& W_base, const int* task_indices, const int* task_exp, int max_tasks,
+                                 const float* x0, const float* sum0, float* y0,
+                                 const float* x1, const float* sum1, float* y1,
+                                 int x_stride_t, int sum_stride_t, cudaStream_t s) {
+    if (qmode(W_base) == 0) {
+        launch_moe_pair_mode<BITS, 0>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+    } else {
+        launch_moe_pair_mode<BITS, 1>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+    }
+}
+
+void gemv_q_moe_pair(const QMat& W_base, const int* task_indices, const int* task_exp, int max_tasks,
+                     const float* x0, const float* sum0, float* y0,
+                     const float* x1, const float* sum1, float* y1,
+                     int x_stride_t, int sum_stride_t, cudaStream_t stream) {
+    if (max_tasks <= 0) return;
+    switch (W_base.bits) {
+        case 2: launch_moe_pair_bits<2>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 3: launch_moe_pair_bits<3>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 4: launch_moe_pair_bits<4>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 5: launch_moe_pair_bits<5>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 6: launch_moe_pair_bits<6>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        case 8: launch_moe_pair_bits<8>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, stream); return;
+        default: std::fprintf(stderr, "gemv_q_moe_pair: unsupported bits %d\n", W_base.bits); std::abort();
     }
 }
 

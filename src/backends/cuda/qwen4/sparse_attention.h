@@ -78,6 +78,16 @@ struct Qwen4SparseSeqScratch {
     __half* mixed_h; // T * heads * head_dim
 };
 
+struct Qwen4SparseSubProf {
+    cudaEvent_t e_proj_in = nullptr;
+    cudaEvent_t e_idx0 = nullptr;
+    cudaEvent_t e_gather0 = nullptr;
+    cudaEvent_t e_attn0 = nullptr;
+    cudaEvent_t e_idx1 = nullptr;
+    cudaEvent_t e_gather1 = nullptr;
+    cudaEvent_t e_attn1 = nullptr;
+};
+
 size_t qwen4_sparse_sort_workspace_size(int groups);
 
 // The cache is written at pos. Callers provide contiguous positions per sequence.
@@ -98,6 +108,6 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                                  const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
                                  const Qwen4SparseScratch& pair_tmp, const float* input, float* output,
                                  float* snap_index_sum, int pos0, cudaStream_t stream,
-                                 int rope_offset = 0);
+                                 int rope_offset = 0, const Qwen4SparseSubProf* sub_prof = nullptr);
 
 } // namespace qv::cuda

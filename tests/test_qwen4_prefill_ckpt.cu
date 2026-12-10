@@ -1,4 +1,6 @@
 #include "qv/engine.h"
+#include "../src/backends/cuda/qwen4/moe.h"
+#include "../src/backends/cuda/qwen4/sparse_attention.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1072,6 +1074,284 @@ int main() try {
             check_cond("mid-file offload alignment & parity",
                        g_mid0 == g_ref0 && g_mid == g_ref && mid_diff <= 1e-5);
         }
+    }
+
+    // 9e: Direct kernel parity for split MoE GEMVs (incl. K=512), zero-stack parallel routing,
+    // vectorized uint4 KV gather, and 32-bit RadixSort tie-breaking.
+    {
+        std::printf("Running Qwen4 MoE K=512 split & sparse vec gather parity suite\n");
+        cudaStream_t stream = nullptr;
+        if (cudaStreamCreate(&stream) != cudaSuccess) std::abort();
+
+        std::mt19937 rng(2026);
+        auto rand_vec = [&](size_t n, float amp) {
+            std::uniform_real_distribution<float> dist(-amp, amp);
+            std::vector<float> v(n);
+            for (auto& x : v) x = dist(rng);
+            return v;
+        };
+        auto upload_bytes = [](const void* p, size_t nbytes) -> void* {
+            void* d = nullptr;
+            if (cudaMalloc(&d, nbytes) != cudaSuccess) std::abort();
+            if (cudaMemcpy(d, p, nbytes, cudaMemcpyHostToDevice) != cudaSuccess) std::abort();
+            return d;
+        };
+        struct PackedQ {
+            qv::cuda::QMat mat{};
+            uint32_t* d_q = nullptr;
+            __half2* d_sm = nullptr;
+        };
+        auto make_qmat3 = [&](const std::vector<float>& vals, int rows, int cols, int group = 64) {
+            const int chunks = cols / 32;
+            const int groups = cols / group;
+            const int bits = 3;
+            std::vector<uint32_t> q(size_t(rows) * chunks * bits, 0);
+            std::vector<__half2> sm(size_t(rows) * groups);
+            for (int r = 0; r < rows; ++r) {
+                for (int g = 0; g < groups; ++g) {
+                    const float* src = vals.data() + size_t(r) * cols + g * group;
+                    float mn = src[0], mx = src[0];
+                    for (int i = 1; i < group; ++i) { mn = std::min(mn, src[i]); mx = std::max(mx, src[i]); }
+                    __half s16 = __float2half((mx - mn) / 7.0f);
+                    __half m16 = __float2half(mn);
+                    float sf = __half2float(s16);
+                    if (sf <= 0.0f) { sf = 1.0f; s16 = __float2half(1.0f); }
+                    const float mf = __half2float(m16);
+                    sm[size_t(r) * groups + g] = __halves2half2(s16, m16);
+                    for (int i = 0; i < group; ++i) {
+                        const int k = g * group + i;
+                        const int c = k >> 5;
+                        const int idx = k & 31;
+                        int qv = std::clamp(int(std::lround((src[i] - mf) / sf)), 0, 7);
+                        uint32_t* w = q.data() + (size_t(r) * chunks + c) * bits;
+                        w[idx & 1] |= uint32_t(qv & 3) << (2 * (idx >> 1));
+                        w[2] |= uint32_t((qv >> 2) & 1) << idx;
+                    }
+                }
+            }
+            PackedQ out{};
+            out.d_q = static_cast<uint32_t*>(upload_bytes(q.data(), q.size() * sizeof(uint32_t)));
+            out.d_sm = static_cast<__half2*>(upload_bytes(sm.data(), sm.size() * sizeof(__half2)));
+            out.mat = {out.d_q, out.d_sm, rows, cols, bits, group == 128 ? 7 : 6, nullptr, nullptr, 0.f, 0.f};
+            return out;
+        };
+
+        // 1) MoE K=512, inter=512, experts=16, topk=4 (single & pair, normalize_topk true & false)
+        {
+            constexpr int H = 512, I = 512, E = 16, K = 4, SW = 512;
+            auto gu_pq = make_qmat3(rand_vec(size_t(E) * 2 * I * H, 0.1f), 2 * I, H);
+            gu_pq.mat.N = 2 * I;
+            auto dn_pq = make_qmat3(rand_vec(size_t(E) * H * I, 0.1f), H, I);
+            dn_pq.mat.N = H;
+            auto sg_pq = make_qmat3(rand_vec(size_t(SW) * H, 0.1f), SW, H);
+            auto su_pq = make_qmat3(rand_vec(size_t(SW) * H, 0.1f), SW, H);
+            auto sd_pq = make_qmat3(rand_vec(size_t(H) * SW, 0.1f), H, SW);
+
+            auto r_w = rand_vec(size_t(E) * H, 0.25f);
+            // Force exact tie between expert 1 and expert 5 weights to check deterministic tie-break
+            for (int i = 0; i < H; ++i) r_w[5 * H + i] = r_w[1 * H + i];
+            auto sg_w = rand_vec(H, 0.25f);
+            float* d_router = static_cast<float*>(upload_bytes(r_w.data(), r_w.size() * sizeof(float)));
+            float* d_sgate = static_cast<float*>(upload_bytes(sg_w.data(), sg_w.size() * sizeof(float)));
+
+            qv::cuda::Qwen4MoeWeights mw{d_router, d_sgate, gu_pq.mat, dn_pq.mat, sg_pq.mat, su_pq.mat, sd_pq.mat};
+            auto in_h = rand_vec(2 * H, 0.5f);
+            float *d_in = static_cast<float*>(upload_bytes(in_h.data(), in_h.size() * sizeof(float)));
+            float *d_out_ref = nullptr, *d_out_gpu = nullptr;
+            cudaMalloc(&d_out_ref, size_t(2) * H * sizeof(float));
+            cudaMalloc(&d_out_gpu, size_t(2) * H * sizeof(float));
+
+            const int ew = std::max(I, SW);
+            qv::cuda::Qwen4MoeScratch sc{};
+            cudaMalloc(&sc.logits, size_t(2) * (E + 1) * sizeof(float));
+            cudaMalloc(&sc.gate_up, size_t(4) * ew * sizeof(float));
+            cudaMalloc(&sc.activated, size_t(2) * ew * sizeof(float));
+            cudaMalloc(&sc.down, size_t(2) * H * sizeof(float));
+            cudaMalloc(&sc.input_sums, size_t(2) * (H / 32) * sizeof(float));
+            cudaMalloc(&sc.act_sums, size_t(2) * (ew / 32) * sizeof(float));
+
+            const int MT = 2 * K;
+            qv::cuda::Qwen4MoeGpuRoute gpu{};
+            gpu.max_tasks = MT;
+            cudaMalloc(&gpu.task_exp, MT * sizeof(int));
+            cudaMalloc(&gpu.task_mode, MT * sizeof(int));
+            cudaMalloc(&gpu.pair_tasks, K * sizeof(int));
+            cudaMalloc(&gpu.single_tasks, MT * sizeof(int));
+            cudaMalloc(&gpu.task_w0, MT * sizeof(float));
+            cudaMalloc(&gpu.task_w1, MT * sizeof(float));
+            cudaMalloc(&gpu.shared_scale, 2 * sizeof(float));
+            cudaMalloc(&gpu.gu0, size_t(MT) * 2 * I * sizeof(float));
+            cudaMalloc(&gpu.gu1, size_t(MT) * 2 * I * sizeof(float));
+            cudaMalloc(&gpu.act0, size_t(MT) * I * sizeof(float));
+            cudaMalloc(&gpu.act1, size_t(MT) * I * sizeof(float));
+            cudaMalloc(&gpu.as0, size_t(MT) * (I / 32) * sizeof(float));
+            cudaMalloc(&gpu.as1, size_t(MT) * (I / 32) * sizeof(float));
+            cudaMalloc(&gpu.dn0, size_t(MT) * H * sizeof(float));
+            cudaMalloc(&gpu.dn1, size_t(MT) * H * sizeof(float));
+            cudaMalloc(&gpu.shared_dn, size_t(2) * H * sizeof(float));
+
+            std::vector<float> hlog1(E + 1), hlog2(2 * (E + 1)), out_ref_h(2 * H), out_gpu_h(2 * H);
+            std::vector<qv::cuda::Qwen4ExpertRoute> rt0(K), rt1(K);
+            for (bool norm_topk : {true, false}) {
+                sc.gpu = nullptr;
+                qv::cuda::qwen4_moe(mw, sc, d_in, d_out_ref, hlog1, rt0, norm_topk, stream);
+                sc.gpu = &gpu;
+                qv::cuda::qwen4_moe(mw, sc, d_in, d_out_gpu, hlog1, rt0, norm_topk, stream);
+                cudaStreamSynchronize(stream);
+                cudaMemcpy(out_ref_h.data(), d_out_ref, size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(out_gpu_h.data(), d_out_gpu, size_t(H) * sizeof(float), cudaMemcpyDeviceToHost);
+                double diff_s = 0.0;
+                for (int i = 0; i < H; ++i) diff_s = std::max(diff_s, std::abs(double(out_ref_h[i]) - double(out_gpu_h[i])));
+                check_cond(norm_topk ? "MoE single K=512 parity (norm)" : "MoE single K=512 parity (full)", diff_s <= 1e-4);
+
+                sc.gpu = nullptr;
+                qv::cuda::qwen4_moe_pair(mw, sc, d_in, d_out_ref, hlog2, rt0, rt1, norm_topk, stream);
+                sc.gpu = &gpu;
+                qv::cuda::qwen4_moe_pair(mw, sc, d_in, d_out_gpu, hlog2, rt0, rt1, norm_topk, stream);
+                cudaStreamSynchronize(stream);
+                cudaMemcpy(out_ref_h.data(), d_out_ref, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(out_gpu_h.data(), d_out_gpu, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
+                double diff_p = 0.0;
+                for (int i = 0; i < 2 * H; ++i) diff_p = std::max(diff_p, std::abs(double(out_ref_h[i]) - double(out_gpu_h[i])));
+                check_cond(norm_topk ? "MoE pair K=512 parity (norm)" : "MoE pair K=512 parity (full)", diff_p <= 1e-4);
+            }
+
+            cudaFree(gu_pq.d_q); cudaFree(gu_pq.d_sm); cudaFree(dn_pq.d_q); cudaFree(dn_pq.d_sm);
+            cudaFree(sg_pq.d_q); cudaFree(sg_pq.d_sm); cudaFree(su_pq.d_q); cudaFree(su_pq.d_sm);
+            cudaFree(sd_pq.d_q); cudaFree(sd_pq.d_sm); cudaFree(d_router); cudaFree(d_sgate);
+            cudaFree(d_in); cudaFree(d_out_ref); cudaFree(d_out_gpu);
+            cudaFree(sc.logits); cudaFree(sc.gate_up); cudaFree(sc.activated); cudaFree(sc.down);
+            cudaFree(sc.input_sums); cudaFree(sc.act_sums);
+            cudaFree(gpu.task_exp); cudaFree(gpu.task_mode); cudaFree(gpu.pair_tasks); cudaFree(gpu.single_tasks);
+            cudaFree(gpu.task_w0); cudaFree(gpu.task_w1); cudaFree(gpu.shared_scale);
+            cudaFree(gpu.gu0); cudaFree(gpu.gu1); cudaFree(gpu.act0); cudaFree(gpu.act1);
+            cudaFree(gpu.as0); cudaFree(gpu.as1); cudaFree(gpu.dn0); cudaFree(gpu.dn1); cudaFree(gpu.shared_dn);
+        }
+
+        // 2) Sparse attention kv_width=512 (vec uint4 int8_4 gather) + RadixSort(32,64) tied-score group order
+        {
+            constexpr int H = 512, HEADS = 8, KVH = 4, HD = 128, KV_W = KVH * HD; // 512
+            constexpr int IH = 4, ID = 128, GRP = 4, BUD = 8, CAP = 32;
+            const int MAX_G = CAP / GRP;
+            const int SEL_N = BUD + GRP - 1;
+            const qv::cuda::Qwen4SparseConfig spc{HEADS, KVH, HD, IH, ID, GRP, BUD, 64, 10000.f, 1e-6f};
+
+            auto q_pq = make_qmat3(rand_vec(size_t(HEADS * 2 * HD) * H, 0.1f), HEADS * 2 * HD, H);
+            auto k_pq = make_qmat3(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H);
+            auto v_pq = make_qmat3(rand_vec(size_t(KV_W) * H, 0.1f), KV_W, H);
+            auto iqk_pq = make_qmat3(rand_vec(size_t((IH + 1) * ID) * H, 0.1f), (IH + 1) * ID, H);
+            auto out_pq = make_qmat3(rand_vec(size_t(H) * (HEADS * HD), 0.1f), H, HEADS * HD);
+            std::vector<float> ones_hd(HD, 1.0f), ones_id(ID, 1.0f);
+            float* d_qs = static_cast<float*>(upload_bytes(ones_hd.data(), HD * sizeof(float)));
+            float* d_ks = static_cast<float*>(upload_bytes(ones_hd.data(), HD * sizeof(float)));
+            float* d_iqs = static_cast<float*>(upload_bytes(ones_id.data(), ID * sizeof(float)));
+            float* d_iks = static_cast<float*>(upload_bytes(ones_id.data(), ID * sizeof(float)));
+            const qv::cuda::Qwen4SparseWeights spw{q_pq.mat, k_pq.mat, v_pq.mat, iqk_pq.mat, out_pq.mat, d_qs, d_ks, d_iqs, d_iks};
+
+            const size_t k_row_b = qv::cuda::qwen4_kv_row_bytes(KV_W, qv::cuda::Qwen4KvFmt::Int8);
+            const size_t v_row_b = qv::cuda::qwen4_kv_row_bytes(KV_W, qv::cuda::Qwen4KvFmt::Int4);
+            auto alloc_sp_state = [&]() {
+                qv::cuda::Qwen4SparseState st{};
+                cudaMalloc(&st.k, size_t(CAP) * k_row_b);
+                cudaMalloc(&st.v, size_t(CAP) * v_row_b);
+                cudaMalloc(&st.index_keys, size_t(MAX_G) * ID * sizeof(float));
+                cudaMalloc(&st.index_sum, size_t(ID) * sizeof(float));
+                cudaMemset(st.index_keys, 0, size_t(MAX_G) * ID * sizeof(float));
+                cudaMemset(st.index_sum, 0, size_t(ID) * sizeof(float));
+                st.capacity = CAP;
+                st.k_fmt = qv::cuda::Qwen4KvFmt::Int8;
+                st.v_fmt = qv::cuda::Qwen4KvFmt::Int4;
+                return st;
+            };
+            auto st_ref = alloc_sp_state();
+            auto st_pair = alloc_sp_state();
+
+            auto alloc_sp_scratch = [&](int tok_m) {
+                qv::cuda::Qwen4SparseScratch t{};
+                cudaMalloc(&t.q, size_t(tok_m) * HEADS * 2 * HD * sizeof(float));
+                cudaMalloc(&t.k, size_t(tok_m) * KV_W * sizeof(float));
+                cudaMalloc(&t.v, size_t(tok_m) * KV_W * sizeof(float));
+                cudaMalloc(&t.index_qk, size_t(tok_m) * (IH + 1) * ID * sizeof(float));
+                cudaMalloc(&t.q_norm, size_t(tok_m) * HEADS * HD * sizeof(float));
+                cudaMalloc(&t.index_q_norm, size_t(IH) * ID * sizeof(float));
+                cudaMalloc(&t.selected, size_t(SEL_N) * sizeof(int));
+                cudaMalloc(&t.logits, size_t(HEADS) * SEL_N * sizeof(float));
+                cudaMalloc(&t.mixed, size_t(tok_m) * HEADS * HD * sizeof(float));
+                cudaMalloc(&t.sums, size_t(tok_m) * (std::max(H, HEADS * HD) / 32) * sizeof(float));
+                t.gathered_capacity = 2 * SEL_N;
+                cudaMalloc(&t.gathered_k, size_t(t.gathered_capacity) * KV_W * sizeof(__half));
+                cudaMalloc(&t.gathered_v, size_t(t.gathered_capacity) * KV_W * sizeof(__half));
+                cudaMalloc(&t.group_ranks, size_t(MAX_G) * sizeof(uint64_t));
+                cudaMalloc(&t.sorted_group_ranks, size_t(MAX_G) * sizeof(uint64_t));
+                t.sort_workspace_bytes = qv::cuda::qwen4_sparse_sort_workspace_size(MAX_G);
+                cudaMalloc(&t.sort_workspace, t.sort_workspace_bytes);
+                t.max_groups = MAX_G;
+                cudaMalloc(&t.group_slot, size_t(MAX_G) * sizeof(int));
+                cudaMemset(t.group_slot, 0xff, size_t(MAX_G) * sizeof(int));
+                cudaMalloc(&t.t1_gather_idx, size_t(SEL_N) * sizeof(int));
+                cudaMalloc(&t.miss_src_ids, size_t(SEL_N) * sizeof(int));
+                cudaMalloc(&t.miss_count, sizeof(int));
+                return t;
+            };
+            auto sc1 = alloc_sp_scratch(1);
+            auto sc2 = alloc_sp_scratch(2);
+
+            auto in_all = rand_vec(size_t(18) * H, 0.4f);
+            float* d_in_all = static_cast<float*>(upload_bytes(in_all.data(), in_all.size() * sizeof(float)));
+            float *d_out1 = nullptr, *d_out2 = nullptr, *d_snap = nullptr;
+            cudaMalloc(&d_out1, size_t(2) * H * sizeof(float));
+            cudaMalloc(&d_out2, size_t(2) * H * sizeof(float));
+            cudaMalloc(&d_snap, size_t(ID) * sizeof(float));
+
+            // First 16 tokens populate 4 groups (> keep=2), then compare pair(16,17) vs two steps
+            for (int p = 0; p < 16; ++p) {
+                qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(p) * H, d_out1, p, stream);
+                qv::cuda::qwen4_sparse_attention(spc, spw, st_pair, sc1, d_in_all + size_t(p) * H, d_out2, p, stream);
+            }
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(16) * H, d_out1, 16, stream);
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(17) * H, d_out1 + H, 17, stream);
+            qv::cuda::qwen4_sparse_attention_pair(spc, spw, st_pair, sc1, sc2, d_in_all + size_t(16) * H, d_out2, d_snap, 16, stream);
+            cudaStreamSynchronize(stream);
+
+            std::vector<float> sp_ref_h(2 * H), sp_pair_h(2 * H);
+            cudaMemcpy(sp_ref_h.data(), d_out1, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(sp_pair_h.data(), d_out2, size_t(2) * H * sizeof(float), cudaMemcpyDeviceToHost);
+            double sp_diff = 0.0;
+            for (int i = 0; i < 2 * H; ++i) sp_diff = std::max(sp_diff, std::abs(double(sp_ref_h[i]) - double(sp_pair_h[i])));
+            check_cond("Sparse pair kv_width=512 int8_4 vec gather parity", sp_diff <= 1e-4);
+
+            // Explicit tied-score test: zero out index_keys so all groups score 0.0f -> must pick groups 0, 1 (0..7)
+            cudaMemsetAsync(st_ref.index_keys, 0, size_t(MAX_G) * ID * sizeof(float), stream);
+            qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(18 - 2) * H, d_out1, 16, stream);
+            cudaStreamSynchronize(stream);
+            std::vector<int> sel_h(BUD);
+            cudaMemcpy(sel_h.data(), sc1.selected, size_t(BUD) * sizeof(int), cudaMemcpyDeviceToHost);
+            bool tie_ok = true;
+            for (int i = 0; i < BUD; ++i) {
+                if (sel_h[i] != i) tie_ok = false;
+            }
+            check_cond("Sparse RadixSort(32,64) tied-score ascending group order", tie_ok);
+
+            auto free_sp_state = [](qv::cuda::Qwen4SparseState& st) {
+                cudaFree(st.k); cudaFree(st.v); cudaFree(st.index_keys); cudaFree(st.index_sum);
+            };
+            auto free_sp_scratch = [](qv::cuda::Qwen4SparseScratch& t) {
+                cudaFree(t.q); cudaFree(t.k); cudaFree(t.v); cudaFree(t.index_qk);
+                cudaFree(t.q_norm); cudaFree(t.index_q_norm); cudaFree(t.selected);
+                cudaFree(t.logits); cudaFree(t.mixed); cudaFree(t.sums);
+                cudaFree(t.gathered_k); cudaFree(t.gathered_v); cudaFree(t.group_ranks);
+                cudaFree(t.sorted_group_ranks); cudaFree(t.sort_workspace);
+                cudaFree(t.group_slot); cudaFree(t.t1_gather_idx); cudaFree(t.miss_src_ids); cudaFree(t.miss_count);
+            };
+            free_sp_state(st_ref); free_sp_state(st_pair);
+            free_sp_scratch(sc1); free_sp_scratch(sc2);
+            cudaFree(q_pq.d_q); cudaFree(q_pq.d_sm); cudaFree(k_pq.d_q); cudaFree(k_pq.d_sm);
+            cudaFree(v_pq.d_q); cudaFree(v_pq.d_sm); cudaFree(iqk_pq.d_q); cudaFree(iqk_pq.d_sm);
+            cudaFree(out_pq.d_q); cudaFree(out_pq.d_sm); cudaFree(d_qs); cudaFree(d_ks); cudaFree(d_iqs); cudaFree(d_iks);
+            cudaFree(d_in_all); cudaFree(d_out1); cudaFree(d_out2); cudaFree(d_snap);
+        }
+
+        cudaStreamDestroy(stream);
     }
 
     std::printf(fails ? "FAILED (%d)\n" : "ALL PASS\n", fails);
