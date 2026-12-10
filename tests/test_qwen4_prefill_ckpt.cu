@@ -1,4 +1,6 @@
 #include "qv/engine.h"
+#include "qv/spec_sampling.h"
+#include "../src/backends/cuda/kernels/elementwise.h"
 #include "../src/backends/cuda/qwen4/gated_residual.h"
 #include "../src/backends/cuda/qwen4/moe.h"
 #include "../src/backends/cuda/qwen4/sparse_attention.h"
@@ -1075,6 +1077,27 @@ int main() try {
             check_cond("mid-file offload alignment & parity",
                        g_mid0 == g_ref0 && g_mid == g_ref && mid_diff <= 1e-5);
         }
+
+        // 9d2: Offloaded embed_tokens to mapped host RAM parity
+        {
+            set_env_var("QV_QWEN4_EMBED_HOST", "1");
+            auto eng_emb = qv::make_cuda_engine(mf, o_full);
+            set_env_var("QV_QWEN4_EMBED_HOST", "");
+            eng_emb->reset();
+            eng_emb->prefill(prompt.data(), T, 0);
+            int g_emb0 = eng_emb->argmax();
+            std::vector<int> g_emb;
+            eng_emb->decode_greedy(g_emb0, T, 16, g_emb, false);
+            eng_emb->step(g_emb.back(), T + 16);
+            std::vector<float> g_emb_logits;
+            eng_emb->logits(g_emb_logits);
+            const double emb_diff = max_abs_diff(g_ref_logits, g_emb_logits);
+            std::printf("    embed_host offload parity max_diff=%.3e (vram=%zu vs full=%zu)\n",
+                        emb_diff, eng_emb->device_bytes_weights(), eng_ref->device_bytes_weights());
+            check_cond("embed_host reduces weight VRAM & bit-exact MTP parity",
+                       eng_emb->device_bytes_weights() < eng_ref->device_bytes_weights() &&
+                       g_emb0 == g_ref0 && g_emb == g_ref && emb_diff == 0.0);
+        }
     }
 
     // 9e: Direct kernel parity for split MoE GEMVs (incl. K=512), zero-stack parallel routing,
@@ -1259,9 +1282,9 @@ int main() try {
                 qv::cuda::Qwen4SparseState st{};
                 cudaMalloc(&st.k, size_t(CAP) * k_row_b);
                 cudaMalloc(&st.v, size_t(CAP) * v_row_b);
-                cudaMalloc(&st.index_keys, size_t(MAX_G) * ID * sizeof(float));
+                cudaMalloc(&st.index_keys, size_t(MAX_G) * ID * sizeof(__half));
                 cudaMalloc(&st.index_sum, size_t(ID) * sizeof(float));
-                cudaMemset(st.index_keys, 0, size_t(MAX_G) * ID * sizeof(float));
+                cudaMemset(st.index_keys, 0, size_t(MAX_G) * ID * sizeof(__half));
                 cudaMemset(st.index_sum, 0, size_t(ID) * sizeof(float));
                 st.capacity = CAP;
                 st.k_fmt = qv::cuda::Qwen4KvFmt::Int8;
@@ -1320,7 +1343,7 @@ int main() try {
             }
             cudaMemcpyAsync(st_pair_null.k, st_pair.k, size_t(CAP) * k_row_b, cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(st_pair_null.v, st_pair.v, size_t(CAP) * v_row_b, cudaMemcpyDeviceToDevice, stream);
-            cudaMemcpyAsync(st_pair_null.index_keys, st_pair.index_keys, size_t(MAX_G) * ID * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            cudaMemcpyAsync(st_pair_null.index_keys, st_pair.index_keys, size_t(MAX_G) * ID * sizeof(__half), cudaMemcpyDeviceToDevice, stream);
             cudaMemcpyAsync(st_pair_null.index_sum, st_pair.index_sum, size_t(ID) * sizeof(float), cudaMemcpyDeviceToDevice, stream);
             float* saved_flash_o = sc1.flash_o;
             sc1.flash_o = nullptr; // force 2-pass reference for st_ref
@@ -1350,7 +1373,7 @@ int main() try {
             check_cond("Sparse score_groups_pair bit-exact == score_groups", sp_pair_score_diff == 0.0);
 
             // Explicit tied-score test: zero out index_keys so all groups score 0.0f -> must pick groups 0..63 (0..255)
-            cudaMemsetAsync(st_ref.index_keys, 0, size_t(MAX_G) * ID * sizeof(float), stream);
+            cudaMemsetAsync(st_ref.index_keys, 0, size_t(MAX_G) * ID * sizeof(__half), stream);
             qv::cuda::qwen4_sparse_attention(spc, spw, st_ref, sc1, d_in_all + size_t(264) * H, d_out1, 264, stream);
             cudaStreamSynchronize(stream);
             std::vector<int> sel_h(BUD);
@@ -1526,6 +1549,80 @@ int main() try {
             cudaFree(gs.mix_logits); cudaFree(gs.sums);
             cudaFree(d_res_ref); cudaFree(d_res_fused); cudaFree(d_br); cudaFree(d_inj_in);
             cudaFree(d_mix_ref); cudaFree(d_mix_fused); cudaFree(d_inj_ref); cudaFree(d_inj_fused);
+        }
+
+        // 6) extract_topk_batch exact parity (V=248320, k=64, incl. ties) & temp=1.0 top_k=20 top_p=0.95 SpecDist parity
+        {
+            constexpr int V_FULL = 248320, K_EXT = 64, STRIDE = 4096;
+            std::vector<float> logits_h(2 * size_t(V_FULL));
+            std::mt19937 rng_t(12345);
+            std::uniform_real_distribution<float> dist_u(-12.0f, 12.0f);
+            for (auto& x : logits_h) x = dist_u(rng_t);
+            // Force explicit tie-breaking cases in row 0 and row 1
+            const float tie_v = 11.5f;
+            for (int idx : {240001, 15, 99999, 5, 180000}) logits_h[idx] = tie_v;
+            logits_h[size_t(V_FULL) + 123456] = 15.0f;
+            logits_h[size_t(V_FULL) + 77] = 15.0f;
+
+            float* d_logits = static_cast<float*>(upload_bytes(logits_h.data(), logits_h.size() * sizeof(float)));
+            int* d_cid = nullptr;
+            float* d_cval = nullptr;
+            qv::cuda::CandMeta* d_meta = nullptr;
+            cudaMalloc(&d_cid, 2 * size_t(STRIDE) * sizeof(int));
+            cudaMalloc(&d_cval, 2 * size_t(STRIDE) * sizeof(float));
+            cudaMalloc(&d_meta, 2 * sizeof(qv::cuda::CandMeta));
+
+            qv::cuda::extract_topk_batch(d_logits, V_FULL, 2, K_EXT, STRIDE, d_cid, d_cval, d_meta, stream);
+            cudaStreamSynchronize(stream);
+
+            std::vector<int> cid_h(2 * size_t(STRIDE));
+            std::vector<float> cval_h(2 * size_t(STRIDE));
+            qv::cuda::CandMeta meta_h[2]{};
+            cudaMemcpy(cid_h.data(), d_cid, 2 * size_t(STRIDE) * sizeof(int), cudaMemcpyDeviceToHost);
+            cudaMemcpy(cval_h.data(), d_cval, 2 * size_t(STRIDE) * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(meta_h, d_meta, 2 * sizeof(qv::cuda::CandMeta), cudaMemcpyDeviceToHost);
+
+            bool topk_exact = true;
+            double dist_diff = 0.0;
+            qv::SpecSamplingParams sp;
+            sp.temperature = 1.0f;
+            sp.top_k = 20;
+            sp.top_p = 0.95f;
+            sp.min_p = 0.0f;
+
+            for (int r = 0; r < 2; ++r) {
+                std::vector<std::pair<float, int>> ref(V_FULL);
+                for (int i = 0; i < V_FULL; ++i) ref[i] = {logits_h[size_t(r) * V_FULL + i], i};
+                std::partial_sort(ref.begin(), ref.begin() + K_EXT, ref.end(),
+                                  [](const auto& a, const auto& b) {
+                                      return (a.first > b.first) || (a.first == b.first && a.second < b.second);
+                                  });
+                if (meta_h[r].count != K_EXT || meta_h[r].mx != ref[0].first) topk_exact = false;
+                for (int k = 0; k < K_EXT; ++k) {
+                    if (cid_h[size_t(r) * STRIDE + k] != ref[k].second ||
+                        cval_h[size_t(r) * STRIDE + k] != ref[k].first) {
+                        topk_exact = false;
+                    }
+                }
+                qv::SpecDist d_dense, d_cand;
+                qv::build_dist_dense(logits_h.data() + size_t(r) * V_FULL, V_FULL, sp, d_dense);
+                const bool ok_cand = qv::build_dist_from_candidates(
+                    cid_h.data() + size_t(r) * STRIDE, cval_h.data() + size_t(r) * STRIDE,
+                    meta_h[r].count, meta_h[r].mx, double(meta_h[r].sum_exp), sp, d_cand, nullptr, 0.0f);
+                if (!ok_cand || d_cand.sp.size() != d_dense.sp.size()) {
+                    dist_diff = 1.0;
+                } else {
+                    for (size_t i = 0; i < d_dense.sp.size(); ++i) {
+                        if (d_cand.sp[i].first != d_dense.sp[i].first) dist_diff = 1.0;
+                        dist_diff = std::max(dist_diff, std::abs(double(d_cand.sp[i].second) - double(d_dense.sp[i].second)));
+                    }
+                }
+            }
+            std::printf("    extract_topk_batch(V=248320,k=64) SpecDist max_diff=%.3e\n", dist_diff);
+            check_cond("extract_topk_batch exact == std::partial_sort (incl. ties)", topk_exact);
+            check_cond("extract_topk_batch + SpecDist(T=1.0,k=20,p=0.95) == dense", dist_diff <= 1e-6);
+
+            cudaFree(d_logits); cudaFree(d_cid); cudaFree(d_cval); cudaFree(d_meta);
         }
 
         cudaStreamDestroy(stream);

@@ -78,7 +78,7 @@ inline void apply_filters_and_temp(std::vector<SpecCand>& cur, double z_full, fl
     }
     if (p.top_p < 1.0f) {
         double denom = 0.0;
-        if (trimmed || (full_vocab && p.top_k > 0)) {
+        if (trimmed || p.top_k > 0) {
             const float cmax = cur[0].val;
             for (const auto& c : cur) denom += std::exp((double)c.val - (double)cmax);
             double cum = 0.0;

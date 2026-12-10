@@ -39,7 +39,7 @@ inline size_t qwen4_kv_row_bytes(int kv_width, Qwen4KvFmt fmt) {
 struct Qwen4SparseState {
     uint8_t* k;            // [capacity, qwen4_kv_row_bytes(kv_heads * head_dim, k_fmt)]
     uint8_t* v;            // [capacity, qwen4_kv_row_bytes(kv_heads * head_dim, v_fmt)]
-    float* index_keys;     // [capacity / group, index_dim]
+    __half* index_keys;    // [capacity / group, index_dim]
     float* index_sum;      // [index_dim], overwritten at each group start
     int capacity;
     Qwen4KvFmt k_fmt = Qwen4KvFmt::Fp16;

@@ -151,7 +151,7 @@ __global__ void scatter_add_mtp_stream(const float* stream_in, const float* emb_
 struct SparseHostView {
     uint8_t* k = nullptr;
     uint8_t* v = nullptr;
-    float* index_keys = nullptr;
+    __half* index_keys = nullptr;
 };
 
 struct Layer {
@@ -267,7 +267,7 @@ public:
                 [](const Layer& layer) { return layer.sparse; }) + size_t(opt_.mtp);
             size_t free_bytes = 0, total_bytes = 0;
             check(cudaMemGetInfo(&free_bytes, &total_bytes));
-            const size_t index_bytes = size_t(opt_.max_ctx / q.index_group) * q.index_dim * sizeof(float);
+            const size_t index_bytes = size_t(opt_.max_ctx / q.index_group) * q.index_dim * sizeof(__half);
             const size_t index_copies = sparse_layers * opt_.n_seq;
             // Keep the frequently scanned index on GPU when there is room
             // for all layers plus recurrent state and CUDA allocations.
@@ -301,9 +301,12 @@ public:
                          double(total_bytes) / (1024.0 * 1024.0), opt_.max_ctx, opt_.n_seq);
             size_t free_vram = 0, total_vram = 0;
             check(cudaMemGetInfo(&free_vram, &total_vram));
-            std::fprintf(stderr, "Qwen4 VRAM: %.1f MiB free / %.1f MiB total (index_keys=%s)\n",
+            const size_t idx_bytes = size_t(opt_.n_seq) * total_kv_layers *
+                                     size_t(opt_.max_ctx / q.index_group) * q.index_dim * sizeof(__half);
+            std::fprintf(stderr, "Qwen4 VRAM: %.1f MiB free / %.1f MiB total (index_keys=%s fp16 %.1f MiB)\n",
                          double(free_vram) / (1024.0 * 1024.0), double(total_vram) / (1024.0 * 1024.0),
-                         (opt_.max_ctx < 32768 || keep_index_on_device_) ? "VRAM" : "host RAM");
+                         (opt_.max_ctx < 32768 || keep_index_on_device_) ? "VRAM" : "host RAM",
+                         double(idx_bytes) / (1024.0 * 1024.0));
         }
         if (prof_enabled_) {
             const int mix_rank = layers_.empty() ? 0 : layers_[0].attn_mix.down.N;
@@ -556,6 +559,7 @@ public:
         }
 
         const float margin = spec_candidate_margin(sp);
+        const bool exact_topk = use_exact_topk(sp);
         GpuDraftParams gp;
         if (sp.min_p > 0.0f && sp.min_keep <= 1) {
             gp.margin = std::max(3.5f, -std::log(sp.min_p) + 0.1f);
@@ -614,14 +618,15 @@ public:
 
             verify_pair(cur, draft, p);
             auto tp2 = prof_enabled_ ? Clock::now() : Clock::time_point{};
-            if (margin >= 0.0f) extract_gpu_rows(v_logits_, 2, margin);
+            ProfStats* prof_ptr = prof_enabled_ ? &prof_mtp_ : nullptr;
+            if (exact_topk || margin >= 0.0f) extract_gpu_rows(v_logits_, 2, margin, exact_topk, prof_ptr);
             else sync();
 
             ++mtp_stats_.cycles;
             ++mtp_stats_.drafted;
 
             Clock::time_point tp3, tp4;
-            build_dist_for_row(v_logits_, 0, margin, sp, tc, p0);
+            build_dist_for_row(v_logits_, 0, margin, exact_topk, sp, tc, p0, prof_ptr);
             if (spec_accept(p0, q_dist, draft, rng)) {
                 ++mtp_stats_.accepted;
                 out.push_back(draft);
@@ -639,7 +644,7 @@ public:
                         break;
                     }
                 }
-                build_dist_for_row(v_logits_, 1, margin, sp, tc, p1);
+                build_dist_for_row(v_logits_, 1, margin, exact_topk, sp, tc, p1, prof_ptr);
                 const int bonus = sample_dist(p1, rng);
                 if (tc) (void)tc->try_accept(bonus);
                 out.push_back(bonus);
@@ -874,8 +879,8 @@ public:
             p += k_bytes;
             copy_d2h(p, st.v, hv.v, v_bytes);
             p += v_bytes;
-            copy_d2h(p, st.index_keys, hv.index_keys, idx_elems);
-            p += idx_elems * sizeof(float);
+            copy_d2h<__half>(p, st.index_keys, hv.index_keys, idx_elems);
+            p += idx_elems * sizeof(__half);
         };
 
         const auto& seq = sequence();
@@ -897,7 +902,7 @@ public:
         const auto& c = cfg_;
         const auto& q = c.qwen4;
         const int kv_width = c.n_kv_heads * c.head_dim;
-        if (h.magic != 0x51344B32u ||
+        if (h.magic != 0x51344B33u ||
             h.n_tokens < 0 || h.n_tokens > opt_.max_ctx ||
             h.n_sparse != n_sparse_ ||
             h.has_mtp != (opt_.mtp ? 1 : 0) ||
@@ -921,8 +926,8 @@ public:
             p += k_bytes;
             copy_h2d(st.v, hv.v, p, v_bytes);
             p += v_bytes;
-            copy_h2d(st.index_keys, hv.index_keys, p, idx_elems);
-            p += idx_elems * sizeof(float);
+            copy_h2d<__half>(st.index_keys, hv.index_keys, p, idx_elems);
+            p += idx_elems * sizeof(__half);
         };
 
         auto& seq = sequence();
@@ -943,25 +948,35 @@ private:
     MappedHostStorage host_cache_;
     CudaStream stream_;
     struct WeightFile {
-        uint8_t* device = nullptr;
-        uint8_t* mapped = nullptr;
-        uint8_t* host = nullptr;
-        size_t host_begin = 0, host_end = 0;
-        size_t mapped_pad = 0, tail_dev_off = 0;
+        struct Seg {
+            size_t off = 0, len = 0;
+            uint8_t* ptr = nullptr;       // device/mapped pointer visible to CUDA kernels
+            uint8_t* host_ptr = nullptr;  // CPU pointer for pinned host segments (nullptr if VRAM)
+        };
+        std::vector<Seg> segs;
         size_t device_bytes = 0, host_bytes = 0;
 
+        const Seg* find_seg(size_t offset) const {
+            for (const auto& s : segs) {
+                if (offset >= s.off && offset < s.off + s.len) return &s;
+            }
+            return nullptr;
+        }
+
         bool is_host(size_t offset) const {
-            return offset >= host_begin && offset < host_end;
+            const Seg* s = find_seg(offset);
+            return s && s->host_ptr != nullptr;
         }
 
         const uint8_t* host_at(size_t offset) const {
-            return (host && is_host(offset)) ? (host + mapped_pad + (offset - host_begin)) : nullptr;
+            const Seg* s = find_seg(offset);
+            return (s && s->host_ptr) ? (s->host_ptr + (offset - s->off)) : nullptr;
         }
 
         uint8_t* at(size_t offset) const {
-            if (offset < host_begin) return device + offset;
-            if (offset < host_end) return mapped + mapped_pad + (offset - host_begin);
-            return device + tail_dev_off + (offset - host_end);
+            const Seg* s = find_seg(offset);
+            if (!s) throw std::out_of_range("WeightFile offset out of range");
+            return s->ptr + (offset - s->off);
         }
     };
     WeightFile file_;
@@ -1012,6 +1027,7 @@ private:
         double moe_vram_ms = 0, moe_off_ms = 0, lm_head_ms = 0;
         double qsa_proj_ms = 0, qsa_idx_ms = 0, qsa_gather_ms = 0, qsa_attn_ms = 0;
         double moe_route_ms = 0, moe_exp_ms = 0, moe_shared_ms = 0;
+        size_t sample_rows = 0, sample_topk_rows = 0, sample_dense_fb = 0, sample_tail_syncs = 0;
     };
     bool prof_enabled_ = false;
     std::vector<cudaEvent_t> prof_events_;
@@ -1067,7 +1083,7 @@ private:
     };
 
     struct Q4KvHdr {
-        uint32_t magic = 0x51344B32u; // "Q4K2"
+        uint32_t magic = 0x51344B33u; // "Q4K3" (fp16 index_keys)
         int32_t n_tokens = 0;
         int32_t n_sparse = 0;
         int32_t has_mtp = 0;
@@ -1096,11 +1112,11 @@ private:
         const int kv_width = c.n_kv_heads * c.head_dim;
         const size_t kv_row_b = qwen4_kv_row_bytes(kv_width, k_fmt_) + qwen4_kv_row_bytes(kv_width, v_fmt_);
         const size_t idx_elems = size_t(n_tokens / q.index_group) * q.index_dim;
-        size_t bytes = size_t(n_sparse_) * (size_t(n_tokens) * kv_row_b + idx_elems * sizeof(float));
+        size_t bytes = size_t(n_sparse_) * (size_t(n_tokens) * kv_row_b + idx_elems * sizeof(__half));
         if (opt_.mtp) {
             const int mtp_tokens = std::max(0, n_tokens - 1);
             const size_t m_idx = size_t(mtp_tokens / q.index_group) * q.index_dim;
-            bytes += size_t(mtp_tokens) * kv_row_b + m_idx * sizeof(float);
+            bytes += size_t(mtp_tokens) * kv_row_b + m_idx * sizeof(__half);
         }
         return bytes;
     }
@@ -1184,6 +1200,14 @@ private:
         return mib << 20;
     }
 
+    static int embed_host_mode() {
+        const char* e = std::getenv("QV_QWEN4_EMBED_HOST");
+        if (!e || !*e) return 2; // auto: offload large standalone embed_tokens to mapped host RAM
+        if (std::strcmp(e, "0") == 0) return 0;
+        if (std::strcmp(e, "1") == 0) return 1;
+        return 2;
+    }
+
     void upload_weights(const ModelFile& model, size_t limit = std::numeric_limits<size_t>::max(),
                         const char* label = "Qwen4 weights", bool always_log = false) {
         std::ifstream input(model.bin_path, std::ios::binary);
@@ -1214,94 +1238,193 @@ private:
             }
         } adv(model.bin_path);
 #endif
-        size_t exp_begin = std::numeric_limits<size_t>::max();
-        size_t host_end = 0;
-        for (const auto& [name, t] : model.tensors) {
-            if (name.find(".experts.") == std::string::npos) continue;
-            for (auto [off, sz] : {std::pair{t.off_q, t.nbytes_q}, std::pair{t.off_sm, t.nbytes_sm}}) {
-                if (sz) {
-                    exp_begin = std::min<size_t>(exp_begin, off);
-                    host_end = std::max<size_t>(host_end, off + sz);
+        using Range = std::pair<size_t, size_t>;
+        std::vector<Range> host_ranges;
+        auto merge_ranges = [](std::vector<Range>& rs) {
+            std::sort(rs.begin(), rs.end());
+            std::vector<Range> out;
+            for (const auto& r : rs) {
+                if (r.second <= r.first) continue;
+                if (!out.empty() && r.first <= out.back().second) {
+                    out.back().second = std::max(out.back().second, r.second);
+                } else {
+                    out.push_back(r);
+                }
+            }
+            rs.swap(out);
+        };
+
+        // Step 1: optionally offload standalone embed_tokens.weight (~273 MiB) to mapped host RAM first
+        // so the remaining weight budget favors active experts and MTP sidecar weights.
+        if (limit == 0) {
+            host_ranges.push_back({0, model.bin_size});
+        } else {
+            auto it_emb = model.tensors.find(std::string(lm) + "embed_tokens.weight");
+            if (it_emb != model.tensors.end()) {
+                const auto& te = it_emb->second;
+                auto it_lm = model.tensors.find("lm_head.weight");
+                const bool tied = (it_lm != model.tensors.end()) &&
+                    ((te.nbytes_q && te.off_q == it_lm->second.off_q) ||
+                     (te.nbytes && te.off == it_lm->second.off));
+                const size_t emb_bytes = te.nbytes + te.nbytes_q + te.nbytes_sm + te.nbytes_rs;
+                const int emode = embed_host_mode();
+                const bool want_emb_host = !tied && emb_bytes > 0 &&
+                    (emode == 1 || (emode == 2 && emb_bytes >= (32u << 20)));
+                if (want_emb_host) {
+                    if (te.nbytes) host_ranges.push_back({te.off, te.off + te.nbytes});
+                    if (te.nbytes_q) host_ranges.push_back({te.off_q, te.off_q + te.nbytes_q});
+                    if (te.nbytes_sm) host_ranges.push_back({te.off_sm, te.off_sm + te.nbytes_sm});
+                    if (te.nbytes_rs) host_ranges.push_back({te.off_rs, te.off_rs + te.nbytes_rs});
+                    merge_ranges(host_ranges);
                 }
             }
         }
-        // Keep the dense tail resident if the expert region alone can cover
-        // the offload. Some files interleave small dense tensors with experts.
-        const size_t needed = model.bin_size - std::min<size_t>(model.bin_size, limit);
-        if (!needed || host_end < needed) host_end = model.bin_size;
-        (void)exp_begin;
-        size_t host_begin = host_end - needed;
-        auto move_to_boundary = [&](size_t& boundary, bool right) {
-            size_t previous;
-            do {
-                previous = boundary;
-                for (const auto& [name, t] : model.tensors) {
-                    for (auto [off, size] : {std::pair{t.off, t.nbytes}, std::pair{t.off_q, t.nbytes_q},
-                                            std::pair{t.off_sm, t.nbytes_sm}}) {
-                        if (off < boundary && size > boundary - off) boundary = right ? off + size : off;
-                    }
-                }
-            } while (boundary != previous);
+
+        auto uncovered_bytes = [&](size_t a, size_t b) {
+            if (b <= a) return size_t(0);
+            size_t cov = 0;
+            for (const auto& r : host_ranges) {
+                const size_t lo = std::max(a, r.first), hi = std::min(b, r.second);
+                if (hi > lo) cov += hi - lo;
+            }
+            return (b - a) - cov;
         };
-        if (needed) {
+
+        const size_t rem_bytes = uncovered_bytes(0, model.bin_size);
+        const size_t needed = rem_bytes > limit ? (rem_bytes - limit) : 0;
+        if (needed > 0) {
+            size_t host_end = 0;
+            for (const auto& [name, t] : model.tensors) {
+                if (name.find(".experts.") == std::string::npos) continue;
+                for (auto [off, sz] : {std::pair{t.off_q, t.nbytes_q}, std::pair{t.off_sm, t.nbytes_sm}}) {
+                    if (sz) host_end = std::max<size_t>(host_end, off + sz);
+                }
+            }
+            if (uncovered_bytes(0, host_end) < needed) host_end = model.bin_size;
+
+            // Find largest host_begin <= host_end with uncovered_bytes(host_begin, host_end) >= needed.
+            size_t host_begin = host_end;
+            size_t acc = 0;
+            size_t cursor = host_end;
+            for (auto it = host_ranges.rbegin(); it != host_ranges.rend() && acc < needed; ++it) {
+                if (it->second >= cursor) {
+                    cursor = std::min(cursor, it->first);
+                    continue;
+                }
+                if (it->second < cursor) {
+                    const size_t gap = cursor - it->second;
+                    if (acc + gap >= needed) {
+                        host_begin = cursor - (needed - acc);
+                        acc = needed;
+                        break;
+                    }
+                    acc += gap;
+                    cursor = it->first;
+                }
+            }
+            if (acc < needed) host_begin = (cursor > (needed - acc)) ? (cursor - (needed - acc)) : 0;
+
+            auto move_to_boundary = [&](size_t& boundary, bool right) {
+                size_t previous;
+                do {
+                    previous = boundary;
+                    for (const auto& [name, t] : model.tensors) {
+                        for (auto [off, size] : {std::pair{t.off, t.nbytes}, std::pair{t.off_q, t.nbytes_q},
+                                                std::pair{t.off_sm, t.nbytes_sm}, std::pair{t.off_rs, t.nbytes_rs}}) {
+                            if (size && off < boundary && size > boundary - off) boundary = right ? off + size : off;
+                        }
+                    }
+                } while (boundary != previous);
+            };
             move_to_boundary(host_begin, false);
             move_to_boundary(host_end, true);
+            host_ranges.push_back({host_begin, host_end});
+            merge_ranges(host_ranges);
         }
-        const size_t host_bytes = host_end - host_begin;
-        const size_t tail_bytes = model.bin_size - host_end;
-        const size_t mapped_pad = host_bytes ? (host_begin & size_t(255)) : 0;
-        const size_t tail_dev_off = tail_bytes ? (align256(host_begin) + (host_end & size_t(255))) : host_begin;
-        const size_t device_bytes = model.bin_size - host_bytes;
-        const size_t device_alloc = tail_dev_off + tail_bytes;
-        const size_t host_alloc = host_bytes + mapped_pad;
-        file_ = {};
-        file_.host_begin = host_begin;
-        file_.host_end = host_end;
-        file_.mapped_pad = mapped_pad;
-        file_.tail_dev_off = tail_dev_off;
-        file_.device_bytes = device_bytes;
-        file_.host_bytes = host_bytes;
-        file_.device = weights_.alloc<uint8_t>(device_alloc);
-        uint8_t* host = nullptr;
-        if (host_bytes) file_.mapped = host_cache_.alloc<uint8_t>(host_alloc, &host);
-        file_.host = host;
-        std::vector<char> chunk(std::min<size_t>(std::max(host_begin, tail_bytes), 32u << 20));
-        size_t file_off = 0;
-        auto upload = [&](size_t bytes, uint8_t* destination) {
-            while (bytes) {
-                const size_t count = std::min(chunk.size(), bytes);
-                if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
-                check(cudaMemcpyAsync(destination, chunk.data(), count, cudaMemcpyHostToDevice, stream_.value));
-                sync();
-#if !defined(_WIN32)
-                adv.drop(file_off, count);
-#endif
-                file_off += count;
-                destination += count;
-                bytes -= count;
+
+        struct RawSeg { size_t off, len; bool is_host; };
+        std::vector<RawSeg> raw;
+        size_t pos = 0;
+        for (const auto& r : host_ranges) {
+            if (r.first > pos) raw.push_back({pos, r.first - pos, false});
+            if (r.second > r.first) raw.push_back({r.first, r.second - r.first, true});
+            pos = std::max(pos, r.second);
+        }
+        if (pos < model.bin_size) raw.push_back({pos, model.bin_size - pos, false});
+
+        size_t dev_bytes = 0, host_bytes = 0, dev_alloc = 0, host_alloc = 0, max_dev_seg = 0;
+        std::vector<size_t> buf_offs(raw.size(), 0);
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const auto& rs = raw[i];
+            if (rs.is_host) {
+                host_alloc = align256(host_alloc) + (rs.off & size_t(255));
+                buf_offs[i] = host_alloc;
+                host_alloc += rs.len;
+                host_bytes += rs.len;
+            } else {
+                dev_alloc = align256(dev_alloc) + (rs.off & size_t(255));
+                buf_offs[i] = dev_alloc;
+                dev_alloc += rs.len;
+                dev_bytes += rs.len;
+                max_dev_seg = std::max(max_dev_seg, rs.len);
             }
-        };
-        upload(host_begin, file_.device);
-        if (host_bytes) {
-            size_t rem = host_bytes;
-            uint8_t* dst = host + mapped_pad;
-            while (rem) {
-                const size_t count = std::min<size_t>(32u << 20, rem);
-                if (!input.read(reinterpret_cast<char*>(dst), count))
-                    throw std::runtime_error("short read on Qwen4 host weights");
+        }
+
+        file_ = {};
+        file_.device_bytes = dev_bytes;
+        file_.host_bytes = host_bytes;
+        uint8_t* dev_base = dev_alloc ? weights_.alloc<uint8_t>(dev_alloc) : nullptr;
+        uint8_t* host_cpu = nullptr;
+        uint8_t* host_dev = host_alloc ? host_cache_.alloc<uint8_t>(host_alloc, &host_cpu) : nullptr;
+        file_.segs.reserve(raw.size());
+        for (size_t i = 0; i < raw.size(); ++i) {
+            const auto& rs = raw[i];
+            if (rs.is_host) {
+                file_.segs.push_back({rs.off, rs.len, host_dev + buf_offs[i], host_cpu + buf_offs[i]});
+            } else {
+                file_.segs.push_back({rs.off, rs.len, dev_base + buf_offs[i], nullptr});
+            }
+        }
+
+        std::vector<char> chunk(max_dev_seg ? std::min<size_t>(max_dev_seg, 32u << 20) : 0);
+        size_t file_off = 0;
+        for (const auto& s : file_.segs) {
+            if (s.host_ptr) {
+                size_t rem = s.len;
+                uint8_t* dst = s.host_ptr;
+                while (rem) {
+                    const size_t count = std::min<size_t>(32u << 20, rem);
+                    if (!input.read(reinterpret_cast<char*>(dst), count)) {
+                        throw std::runtime_error("short read on Qwen4 host weights");
+                    }
 #if !defined(_WIN32)
-                adv.drop(file_off, count);
+                    adv.drop(file_off, count);
 #endif
-                file_off += count;
-                dst += count;
-                rem -= count;
+                    file_off += count;
+                    dst += count;
+                    rem -= count;
+                }
+            } else {
+                size_t rem = s.len;
+                uint8_t* dst = s.ptr;
+                while (rem) {
+                    const size_t count = std::min(chunk.size(), rem);
+                    if (!input.read(chunk.data(), count)) throw std::runtime_error("short read on Qwen4 weights");
+                    check(cudaMemcpyAsync(dst, chunk.data(), count, cudaMemcpyHostToDevice, stream_.value));
+                    sync();
+#if !defined(_WIN32)
+                    adv.drop(file_off, count);
+#endif
+                    file_off += count;
+                    dst += count;
+                    rem -= count;
+                }
             }
         }
         if (host_bytes || always_log) {
             std::fprintf(stderr, "%s: %zu MiB VRAM, %zu MiB mapped RAM\n",
-                         label, device_bytes >> 20, host_bytes >> 20);
+                         label, dev_bytes >> 20, host_bytes >> 20);
         }
-        if (tail_bytes) upload(tail_bytes, file_.device + tail_dev_off);
         input.close();
     }
 
@@ -1681,9 +1804,9 @@ private:
         uint8_t* k_dev = host ? host_cache_.alloc<uint8_t>(k_bytes, &host_view.k) : state_.alloc<uint8_t>(k_bytes);
         uint8_t* v_dev = host ? host_cache_.alloc<uint8_t>(v_bytes, &host_view.v) : state_.alloc<uint8_t>(v_bytes);
         const size_t index_count = size_t(cap / q.index_group) * q.index_dim;
-        float* index = (host && !keep_index_on_device_)
-            ? host_cache_.alloc<float>(index_count, &host_view.index_keys)
-            : state_.alloc<float>(index_count);
+        __half* index = (host && !keep_index_on_device_)
+            ? host_cache_.alloc<__half>(index_count, &host_view.index_keys)
+            : state_.alloc<__half>(index_count);
         return {k_dev, v_dev, index, state_.alloc<float>(q.index_dim), cap, k_fmt_, v_fmt_};
     }
 
@@ -2065,11 +2188,22 @@ private:
         return int(std::max_element(h_sfull_.data(), h_sfull_.data() + V) - h_sfull_.data());
     }
 
-    void extract_gpu_rows(const float* d_logits_base, int n_rows, float margin) {
+    static bool use_exact_topk(const SpecSamplingParams& sp) {
+        const int need_k = std::max(sp.top_k, std::max(1, sp.min_keep));
+        return sp.temperature > 0.0f && sp.top_k > 0 && need_k <= SPEC_FAST_SLICE;
+    }
+
+    void extract_gpu_rows(const float* d_logits_base, int n_rows, float margin,
+                          bool exact_topk = false, ProfStats* sp_stats = nullptr) {
         const int V = cfg_.vocab;
         const auto stream = stream_.value;
-        extract_top_candidates_batch(d_logits_base, V, n_rows, margin, SPEC_MAX_CAND,
-                                     d_scand_id_, d_scand_val_, d_smeta_, stream);
+        if (exact_topk) {
+            extract_topk_batch(d_logits_base, V, n_rows, SPEC_FAST_SLICE, SPEC_MAX_CAND,
+                               d_scand_id_, d_scand_val_, d_smeta_, stream);
+        } else {
+            extract_top_candidates_batch(d_logits_base, V, n_rows, margin, SPEC_MAX_CAND,
+                                         d_scand_id_, d_scand_val_, d_smeta_, stream);
+        }
         check(cudaMemcpyAsync(h_smeta_, d_smeta_, size_t(n_rows) * sizeof(CandMeta), cudaMemcpyDeviceToHost, stream));
         for (int t = 0; t < n_rows; ++t) {
             check(cudaMemcpyAsync(h_scand_id_ + size_t(t) * SPEC_MAX_CAND,
@@ -2080,6 +2214,11 @@ private:
                                   size_t(SPEC_FAST_SLICE) * sizeof(float), cudaMemcpyDeviceToHost, stream));
         }
         sync();
+        if (sp_stats) {
+            sp_stats->sample_rows += size_t(n_rows);
+            if (exact_topk) sp_stats->sample_topk_rows += size_t(n_rows);
+        }
+        if (exact_topk) return;
         bool any_tail = false;
         for (int t = 0; t < n_rows; ++t) {
             const int cnt = h_smeta_[t].count;
@@ -2094,21 +2233,27 @@ private:
                 any_tail = true;
             }
         }
-        if (any_tail) sync();
+        if (any_tail) {
+            sync();
+            if (sp_stats) ++sp_stats->sample_tail_syncs;
+        }
     }
 
-    void build_dist_for_row(const float* d_logits_base, int row, float margin,
-                            const SpecSamplingParams& sp, TokenConstraint* tc, SpecDist& out_dist) {
+    void build_dist_for_row(const float* d_logits_base, int row, float margin, bool exact_topk,
+                            const SpecSamplingParams& sp, TokenConstraint* tc, SpecDist& out_dist,
+                            ProfStats* sp_stats = nullptr) {
         const int V = cfg_.vocab;
         bool ok = false;
-        if (margin >= 0.0f) {
+        const float eff_margin = exact_topk ? 0.0f : margin;
+        if (exact_topk || margin >= 0.0f) {
             const CandMeta& md = h_smeta_[row];
             ok = md.count > 0 && md.count <= SPEC_MAX_CAND &&
                  build_dist_from_candidates(h_scand_id_ + size_t(row) * SPEC_MAX_CAND,
                                             h_scand_val_ + size_t(row) * SPEC_MAX_CAND,
-                                            md.count, md.mx, double(md.sum_exp), sp, out_dist, tc, margin);
+                                            md.count, md.mx, double(md.sum_exp), sp, out_dist, tc, eff_margin);
         }
         if (!ok) {
+            if (sp_stats) ++sp_stats->sample_dense_fb;
             if (int(h_sfull_.size()) < V) h_sfull_.resize(V);
             check(cudaMemcpyAsync(h_sfull_.data(), d_logits_base + size_t(row) * V,
                                   size_t(V) * sizeof(float), cudaMemcpyDeviceToHost, stream_.value));
@@ -2120,9 +2265,12 @@ private:
     void build_dists_from_gpu(const float* d_logits_base, int n_rows, const SpecSamplingParams& sp,
                               SpecDist* out_dists, TokenConstraint* tc = nullptr) {
         const float margin = spec_candidate_margin(sp);
-        if (margin >= 0.0f) extract_gpu_rows(d_logits_base, n_rows, margin);
+        const bool exact_topk = use_exact_topk(sp);
+        if (exact_topk || margin >= 0.0f) extract_gpu_rows(d_logits_base, n_rows, margin, exact_topk);
         else sync();
-        for (int t = 0; t < n_rows; ++t) build_dist_for_row(d_logits_base, t, margin, sp, tc, out_dists[t]);
+        for (int t = 0; t < n_rows; ++t) {
+            build_dist_for_row(d_logits_base, t, margin, exact_topk, sp, tc, out_dists[t]);
+        }
     }
 
     void mtp_step(Sequence& seq, int token, const float* prev_hidden, int mtp_pos, bool propose) {
@@ -2281,11 +2429,14 @@ private:
                          prof_mtp_.moe_off_ms * inv, prof_mtp_.lm_head_ms * inv,
                          prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
             std::fprintf(stderr,
-                         "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f)\n",
+                         "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f) "
+                         "sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
                          prof_mtp_.qsa_proj_ms * inv, prof_mtp_.qsa_idx_ms * inv,
                          prof_mtp_.qsa_gather_ms * inv, prof_mtp_.qsa_attn_ms * inv,
                          prof_mtp_.moe_route_ms * inv, prof_mtp_.moe_exp_ms * inv,
-                         prof_mtp_.moe_shared_ms * inv);
+                         prof_mtp_.moe_shared_ms * inv,
+                         prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
+                         prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
             prof_mtp_ = {};
         }
         if (prof_plain_.count >= (force ? 1 : 100)) {

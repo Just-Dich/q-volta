@@ -25,6 +25,8 @@ void extract_top_candidates(const float* x, int n, float margin, int max_cand,
                             int* cand_id, float* cand_val, CandMeta* meta, cudaStream_t s);
 void extract_top_candidates_batch(const float* x, int n, int n_rows, float margin, int max_cand,
                                   int* cand_id, float* cand_val, CandMeta* meta, cudaStream_t s);
+void extract_topk_batch(const float* x, int n, int n_rows, int k_ext, int stride,
+                        int* cand_id, float* cand_val, CandMeta* meta, cudaStream_t s);
 
 constexpr int DRAFT_MAX_CAND = 256;
 struct GpuDraftParams {

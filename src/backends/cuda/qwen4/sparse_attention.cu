@@ -218,7 +218,7 @@ __global__ void append_values_seq(const float* v, __half* cache, int width, int 
 }
 
 __global__ void append_index_key_seq(const float* index_qk, int index_qk_stride, int index_k_offset,
-                                     const float* scale, float* accumulator, float* compressed,
+                                     const float* scale, float* accumulator, __half* compressed,
                                      Qwen4SparseConfig c, int pos0, int T, int rope_offset) {
     __shared__ float normalized[256];
     __shared__ float reduction[32];
@@ -243,7 +243,7 @@ __global__ void append_index_key_seq(const float* index_qk, int index_qk_stride,
         __syncthreads();
         if (i < c.index_dim) {
             compressed[size_t(pos / c.group) * c.index_dim + i] =
-                rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta);
+                __float2half_rn(rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta));
         }
         __syncthreads();
     }
@@ -253,7 +253,7 @@ __global__ void append_index_key_seq(const float* index_qk, int index_qk_stride,
 }
 
 __global__ void append_index_key(const float* key, const float* scale, float* accumulator,
-                                 float* compressed, Qwen4SparseConfig c, int pos, int rope_offset) {
+                                 __half* compressed, Qwen4SparseConfig c, int pos, int rope_offset) {
     __shared__ float normalized[256];
     __shared__ float reduction[32];
     const int i = threadIdx.x;
@@ -274,35 +274,36 @@ __global__ void append_index_key(const float* key, const float* scale, float* ac
     __syncthreads();
     if (i < c.index_dim) {
         compressed[size_t(pos / c.group) * c.index_dim + i] =
-            rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta);
+            __float2half_rn(rotate_component(normalized, i, c.rope_dim, pos - slot + rope_offset, c.rope_theta));
     }
 }
 
 constexpr int index_warps = 4;
 constexpr int index_threads = index_warps * 32;
 
-__global__ void score_groups(const float* query, const float* keys, uint64_t* ranks,
+__global__ void score_groups(const float* query, const __half* keys, uint64_t* ranks,
                              Qwen4SparseConfig c, int groups) {
     const int group = blockIdx.x * index_warps + threadIdx.x / 32;
     if (group >= groups) return;
     const int lane = threadIdx.x % 32;
-    const float* key = keys + size_t(group) * c.index_dim;
+    const __half* key = keys + size_t(group) * c.index_dim;
 
     // One warp handles a group, with no block barriers between index heads.
     float combined = 0.0f;
     if (c.index_dim == 128) {
-        const float k0 = key[lane], k1 = key[lane + 32];
-        const float k2 = key[lane + 64], k3 = key[lane + 96];
+        const uint2 kv = __ldg(reinterpret_cast<const uint2*>(key) + lane);
+        const float2 ka = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 kb = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
         for (int h = 0; h < c.index_heads; ++h) {
-            const float* q = query + h * 128 + lane;
-            const float dot = k0 * q[0] + k1 * q[32] + k2 * q[64] + k3 * q[96];
+            const float4 qv = __ldg(reinterpret_cast<const float4*>(query + h * 128) + lane);
+            const float dot = ka.x * qv.x + ka.y * qv.y + kb.x * qv.z + kb.y * qv.w;
             combined += fmaxf(warp_sum(dot), 0.0f);
         }
     } else {
         for (int h = 0; h < c.index_heads; ++h) {
             float dot = 0.0f;
             for (int i = lane; i < c.index_dim; i += 32) {
-                dot += query[h * c.index_dim + i] * key[i];
+                dot += query[h * c.index_dim + i] * __half2float(key[i]);
             }
             combined += fmaxf(warp_sum(dot), 0.0f);
         }
@@ -314,27 +315,28 @@ __global__ void score_groups(const float* query, const float* keys, uint64_t* ra
     }
 }
 
-__global__ void score_groups_pair(const float* query0, const float* query1, const float* keys,
+__global__ void score_groups_pair(const float* query0, const float* query1, const __half* keys,
                                   uint64_t* ranks0, uint64_t* ranks1, Qwen4SparseConfig c,
                                   int groups0, int groups1) {
     const int group = blockIdx.x * index_warps + threadIdx.x / 32;
     if (group >= groups1) return;
     const int lane = threadIdx.x % 32;
-    const float* key = keys + size_t(group) * c.index_dim;
+    const __half* key = keys + size_t(group) * c.index_dim;
     const bool need0 = group < groups0;
 
     float combined0 = 0.0f;
     float combined1 = 0.0f;
     if (c.index_dim == 128) {
-        const float k0 = key[lane], k1 = key[lane + 32];
-        const float k2 = key[lane + 64], k3 = key[lane + 96];
+        const uint2 kv = __ldg(reinterpret_cast<const uint2*>(key) + lane);
+        const float2 ka = __half22float2(*reinterpret_cast<const __half2*>(&kv.x));
+        const float2 kb = __half22float2(*reinterpret_cast<const __half2*>(&kv.y));
         for (int h = 0; h < c.index_heads; ++h) {
-            const float* q1 = query1 + h * 128 + lane;
-            const float dot1 = k0 * q1[0] + k1 * q1[32] + k2 * q1[64] + k3 * q1[96];
+            const float4 q1v = __ldg(reinterpret_cast<const float4*>(query1 + h * 128) + lane);
+            const float dot1 = ka.x * q1v.x + ka.y * q1v.y + kb.x * q1v.z + kb.y * q1v.w;
             combined1 += fmaxf(warp_sum(dot1), 0.0f);
             if (need0) {
-                const float* q0 = query0 + h * 128 + lane;
-                const float dot0 = k0 * q0[0] + k1 * q0[32] + k2 * q0[64] + k3 * q0[96];
+                const float4 q0v = __ldg(reinterpret_cast<const float4*>(query0 + h * 128) + lane);
+                const float dot0 = ka.x * q0v.x + ka.y * q0v.y + kb.x * q0v.z + kb.y * q0v.w;
                 combined0 += fmaxf(warp_sum(dot0), 0.0f);
             }
         }
@@ -343,7 +345,7 @@ __global__ void score_groups_pair(const float* query0, const float* query1, cons
             float dot0 = 0.0f;
             float dot1 = 0.0f;
             for (int i = lane; i < c.index_dim; i += 32) {
-                const float kv = key[i];
+                const float kv = __half2float(key[i]);
                 dot1 += query1[h * c.index_dim + i] * kv;
                 if (need0) dot0 += query0[h * c.index_dim + i] * kv;
             }
