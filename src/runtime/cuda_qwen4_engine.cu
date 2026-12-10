@@ -182,6 +182,10 @@ struct Sequence {
     Qwen4SparseState mtp_cache{};
     SparseHostView mtp_host{};
     std::vector<LayerState> layers;
+    std::vector<cudaGraphExec_t> v_graphs;
+    cudaGraphExec_t mtp_pre_propose_graph = nullptr;
+    cudaGraphExec_t mtp_pre_commit_graph = nullptr;
+    cudaGraphExec_t mtp_post_propose_graph = nullptr;
 };
 
 class CudaQwen4Engine final : public Engine {
@@ -229,6 +233,8 @@ public:
 
         const char* prof_env = std::getenv("QV_QWEN4_PROFILE");
         prof_enabled_ = prof_env && *prof_env && !(prof_env[0] == '0' && prof_env[1] == '\0');
+        const char* graph_env = std::getenv("QV_QWEN4_GRAPH");
+        graph_enabled_ = !(graph_env && graph_env[0] == '0' && graph_env[1] == '\0');
 
         sparse_ = {c.n_heads, c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim,
                    q.index_group, q.index_budget, c.rope_dim, float(c.rope_theta), c.eps};
@@ -261,6 +267,7 @@ public:
         ngram_len_ = ngrams_ ? int(ngrams_->make_index().state().size()) : 0;
 
         allocate_workspaces();
+        if (opt_.mtp) build_verify_plan();
 
         if (opt_.max_ctx >= 32768) {
             const size_t sparse_layers = std::count_if(layers_.begin(), layers_.end(),
@@ -312,11 +319,12 @@ public:
             const int mix_rank = layers_.empty() ? 0 : layers_[0].attn_mix.down.N;
             std::fprintf(stderr,
                          "Qwen4 dims: layers=%zu (sparse=%d lin=%zu) hidden=%d streams=%d mix_rank=%d "
-                         "lin_heads=%d/%d sparse_kv=%dx%d idx=%dx%d budget=%d\n",
+                         "lin_heads=%d/%d sparse_kv=%dx%d idx=%dx%d budget=%d graph=%s\n",
                          layers_.size(), n_sparse_, layers_.size() - size_t(n_sparse_),
                          c.hidden, q.streams, mix_rank, c.lin_k_heads, c.lin_v_heads,
-                         c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim, q.index_budget);
-            const size_t need_events = layers_.size() * 16 + 16;
+                         c.n_kv_heads, c.head_dim, q.index_heads, q.index_dim, q.index_budget,
+                         graph_enabled_ ? "on" : "off");
+            const size_t need_events = layers_.size() * 16 + 32;
             prof_events_.resize(need_events, nullptr);
             for (auto& ev : prof_events_) check(cudaEventCreate(&ev));
         }
@@ -325,6 +333,14 @@ public:
     ~CudaQwen4Engine() override {
         flush_profile(true);
         cudaStreamSynchronize(stream_.value);
+        for (auto& seq : sequences_) {
+            for (auto g : seq.v_graphs) {
+                if (g) cudaGraphExecDestroy(g);
+            }
+            if (seq.mtp_pre_propose_graph) cudaGraphExecDestroy(seq.mtp_pre_propose_graph);
+            if (seq.mtp_pre_commit_graph) cudaGraphExecDestroy(seq.mtp_pre_commit_graph);
+            if (seq.mtp_post_propose_graph) cudaGraphExecDestroy(seq.mtp_post_propose_graph);
+        }
         if (moe_dma_.copy_stream) {
             cudaStreamSynchronize(moe_dma_.copy_stream);
             for (int s = 0; s < 2; ++s) {
@@ -963,11 +979,6 @@ private:
             return nullptr;
         }
 
-        bool is_host(size_t offset) const {
-            const Seg* s = find_seg(offset);
-            return s && s->host_ptr != nullptr;
-        }
-
         const uint8_t* host_at(size_t offset) const {
             const Seg* s = find_seg(offset);
             return (s && s->host_ptr) ? (s->host_ptr + (offset - s->off)) : nullptr;
@@ -986,6 +997,7 @@ private:
     std::vector<Sequence> sequences_;
     int active_ = 0;
     bool keep_index_on_device_ = false;
+    bool graph_enabled_ = true;
     Qwen4KvFmt k_fmt_ = Qwen4KvFmt::Fp16;
     Qwen4KvFmt v_fmt_ = Qwen4KvFmt::Fp16;
 
@@ -1027,11 +1039,36 @@ private:
         double moe_vram_ms = 0, moe_off_ms = 0, lm_head_ms = 0;
         double qsa_proj_ms = 0, qsa_idx_ms = 0, qsa_gather_ms = 0, qsa_attn_ms = 0;
         double moe_route_ms = 0, moe_exp_ms = 0, moe_shared_ms = 0;
+        double graph_ms = 0;
+        size_t graph_launches = 0;
         size_t sample_rows = 0, sample_topk_rows = 0, sample_dense_fb = 0, sample_tail_syncs = 0;
+    };
+    enum class VerifyOpKind {
+        EmbedBroadcast, PleDyn, AttnMix, SparseProjIn, SparseCoreDyn, SparseProjOut,
+        LinearAttn, MlpMix, MoeGpu, MoeHostDyn, InjectRes, FinalHead
+    };
+    struct VerifyOp {
+        VerifyOpKind kind;
+        size_t layer_idx = 0;
+        size_t sub_idx = 0;
+        bool flag = false;
+    };
+    struct VerifyStep {
+        bool is_graph = false;
+        size_t begin = 0, end = 0, graph_idx = 0;
+    };
+    struct ProfSpan { size_t s = 0, e = 0; };
+    struct SparseCoreSpan {
+        size_t start = 0, idx0 = 0, gather0 = 0, attn0 = 0, idx1 = 0, gather1 = 0, attn1 = 0;
     };
     bool prof_enabled_ = false;
     std::vector<cudaEvent_t> prof_events_;
     std::vector<LayerProfIdx> prof_layers_;
+    std::vector<VerifyOp> verify_ops_;
+    std::vector<VerifyStep> verify_steps_;
+    size_t verify_num_graphs_ = 0;
+    std::vector<ProfSpan> prof_graph_spans_, prof_ple_spans_, prof_moe_off_spans_;
+    std::vector<SparseCoreSpan> prof_sparse_spans_;
     ProfStats prof_plain_{}, prof_mtp_{};
 
     // 2-token MTP verify & speculative sampling state (allocated only when opt_.mtp)
@@ -2279,28 +2316,198 @@ private:
         const auto stream = stream_.value;
         const auto& layer = mtp_layer_;
         check(cudaMemcpyAsync(token_, &token, sizeof(int), cudaMemcpyHostToDevice, stream));
-        embed(embeddings_, token_, branch_, stream);
-        rmsnorm(branch_, mtp_embed_norm_, mixed_, mix_tmp_.sums, h, eps, stream);
-        gemv_q(mtp_embed_, mixed_, mix_tmp_.sums, mtp_embedding_, nullptr, stream);
-        for (int j = 0; j < streams; ++j) {
-            const int offset = j * h;
-            rmsnorm(prev_hidden + offset, mtp_hidden_norm_ + offset,
-                    mixed_, mix_tmp_.sums, h, eps, stream);
-            gemv_q(mtp_hidden_, mixed_, mix_tmp_.sums, residual_ + offset, nullptr, stream);
+        auto run_pre = [&]() {
+            embed(embeddings_, token_, branch_, stream);
+            rmsnorm(branch_, mtp_embed_norm_, mixed_, mix_tmp_.sums, h, eps, stream);
+            gemv_q(mtp_embed_, mixed_, mix_tmp_.sums, mtp_embedding_, nullptr, stream);
+            for (int j = 0; j < streams; ++j) {
+                const int offset = j * h;
+                rmsnorm(prev_hidden + offset, mtp_hidden_norm_ + offset,
+                        mixed_, mix_tmp_.sums, h, eps, stream);
+                gemv_q(mtp_hidden_, mixed_, mix_tmp_.sums, residual_ + offset, nullptr, stream);
+            }
+            add_embedding<<<(features() + 255) / 256, 256, 0, stream>>>(
+                residual_, mtp_embedding_, features(), h);
+            qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+        };
+        if (graph_enabled_ && prev_hidden == seq.last_hidden) {
+            capture_and_launch(seq.mtp_pre_propose_graph, stream, run_pre);
+        } else if (graph_enabled_ && prev_hidden == v_residual_) {
+            capture_and_launch(seq.mtp_pre_commit_graph, stream, run_pre);
+        } else {
+            run_pre();
         }
-        add_embedding<<<(features() + 255) / 256, 256, 0, stream>>>(
-            residual_, mtp_embedding_, features(), h);
-        qwen4_mix_residual(layer.attn_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
         qwen4_sparse_attention(mtp_sparse_, layer.qsa, seq.mtp_cache, sparse_tmp_, mixed_, branch_, mtp_pos,
                                stream, !propose, 1);
         if (!propose) return;
-        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
-        qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
-        qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, cfg_.qwen4.normalize_topk, stream);
-        qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
-        qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mtp_head_input_, nullptr, streams, h, eps, stream);
-        xsum32(mtp_head_input_, mtp_head_sums_, h, stream);
-        gemv_q(lm_head_, mtp_head_input_, mtp_head_sums_, mtp_logits_, nullptr, stream);
+        auto run_post = [&]() {
+            qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+            qwen4_mix_residual(layer.mlp_mix, mix_tmp_, residual_, mixed_, injection_, streams, h, eps, stream);
+            qwen4_moe(layer.mlp, moe_tmp_, mixed_, branch_, router_logits_, routes_, cfg_.qwen4.normalize_topk, stream);
+            qwen4_inject_residual(residual_, branch_, injection_, streams, h, stream);
+            qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mtp_head_input_, nullptr, streams, h, eps, stream);
+            xsum32(mtp_head_input_, mtp_head_sums_, h, stream);
+            gemv_q(lm_head_, mtp_head_input_, mtp_head_sums_, mtp_logits_, nullptr, stream);
+        };
+        if (graph_enabled_ && can_capture_moe(layer.mlp, false)) {
+            capture_and_launch(seq.mtp_post_propose_graph, stream, run_post);
+        } else {
+            run_post();
+        }
+    }
+
+    bool can_capture_moe(const Qwen4MoeWeights& w, bool pair) const {
+        if (std::getenv("QV_GEMV_CFG") != nullptr) return false;
+        if (w.host_gate_up_q || w.host_gate_up_sm || w.host_down_q || w.host_down_sm) return false;
+        const auto* g = pair ? v_moe_tmp_.gpu : moe_tmp_.gpu;
+        if (!g) return false;
+        const int experts = cfg_.qwen4.experts, topk = cfg_.qwen4.topk, inter = w.expert_down.K;
+        if (experts <= 0 || experts > 512 || topk <= 0 || topk > 32 || (inter & 31) != 0) return false;
+        if (w.expert_gate_up.sm8 || w.expert_down.sm8) return false;
+        if ((w.expert_gate_up.gshift != 6 && w.expert_gate_up.gshift != 7) ||
+            (w.expert_down.gshift != 6 && w.expert_down.gshift != 7)) return false;
+        return true;
+    }
+
+    template <class Fn>
+    void capture_and_launch(cudaGraphExec_t& slot, cudaStream_t stream, Fn&& body) {
+        if (!slot) {
+            cudaGraph_t graph = nullptr;
+            check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            bool capturing = true;
+            try {
+                body();
+                capturing = false;
+                check(cudaStreamEndCapture(stream, &graph));
+                check(cudaGraphInstantiate(&slot, graph, 0));
+                cudaGraphDestroy(graph);
+            } catch (...) {
+                if (capturing) {
+                    cudaGraph_t discard = nullptr;
+                    cudaStreamEndCapture(stream, &discard);
+                    if (discard) cudaGraphDestroy(discard);
+                }
+                if (graph) cudaGraphDestroy(graph);
+                throw;
+            }
+        }
+        check(cudaGraphLaunch(slot, stream));
+    }
+
+    void build_verify_plan() {
+        verify_ops_.clear();
+        verify_steps_.clear();
+        verify_num_graphs_ = 0;
+        verify_ops_.push_back({VerifyOpKind::EmbedBroadcast, 0, 0, false});
+        size_t lin_i = 0, sp_i = 0, ple_i = 0;
+        bool pending_inject = false;
+        for (size_t i = 0; i < layers_.size(); ++i) {
+            const auto& layer = layers_[i];
+            if (layer.ple) verify_ops_.push_back({VerifyOpKind::PleDyn, i, ple_i++, false});
+            verify_ops_.push_back({VerifyOpKind::AttnMix, i, 0, pending_inject});
+            pending_inject = false;
+            if (layer.sparse) {
+                verify_ops_.push_back({VerifyOpKind::SparseProjIn, i, 0, false});
+                verify_ops_.push_back({VerifyOpKind::SparseCoreDyn, i, sp_i++, false});
+                verify_ops_.push_back({VerifyOpKind::SparseProjOut, i, 0, false});
+            } else {
+                verify_ops_.push_back({VerifyOpKind::LinearAttn, i, lin_i++, false});
+            }
+            verify_ops_.push_back({VerifyOpKind::MlpMix, i, 0, false});
+            if (can_capture_moe(layer.mlp, true)) {
+                verify_ops_.push_back({VerifyOpKind::MoeGpu, i, 0, false});
+            } else {
+                verify_ops_.push_back({VerifyOpKind::MoeHostDyn, i, 0, false});
+            }
+            if (i + 1 < layers_.size() && layers_[i + 1].ple) {
+                verify_ops_.push_back({VerifyOpKind::InjectRes, i, 0, false});
+            } else {
+                pending_inject = true;
+            }
+        }
+        verify_ops_.push_back({VerifyOpKind::FinalHead, 0, 0, pending_inject});
+
+        auto is_dyn = [](VerifyOpKind k) {
+            return k == VerifyOpKind::PleDyn || k == VerifyOpKind::SparseCoreDyn || k == VerifyOpKind::MoeHostDyn;
+        };
+        size_t i = 0;
+        while (i < verify_ops_.size()) {
+            if (is_dyn(verify_ops_[i].kind)) {
+                verify_steps_.push_back({false, i, i + 1, 0});
+                ++i;
+            } else {
+                const size_t start = i;
+                while (i < verify_ops_.size() && !is_dyn(verify_ops_[i].kind)) ++i;
+                verify_steps_.push_back({true, start, i, verify_num_graphs_++});
+            }
+        }
+    }
+
+    void exec_verify_static_op(Sequence& seq, const VerifyOp& op, cudaStream_t stream) {
+        const auto& c = cfg_;
+        const auto& q = c.qwen4;
+        const int h = c.hidden, f = features();
+        constexpr int threads = 256;
+        const size_t conv_elems = size_t(linear_width()) * 3;
+        const size_t rec_elems = size_t(c.lin_v_heads) * c.lin_k_dim * c.lin_v_dim;
+        switch (op.kind) {
+            case VerifyOpKind::EmbedBroadcast:
+                embed(embeddings_, v_tok_, v_branch_, stream);
+                embed(embeddings_, v_tok_ + 1, v_branch_ + h, stream);
+                broadcast_streams_seq<<<dim3((h + threads - 1) / threads, 2), threads, 0, stream>>>(
+                    v_branch_, v_residual_, q.streams, h);
+                break;
+            case VerifyOpKind::AttnMix:
+                if (op.flag) {
+                    qwen4_inject_and_mix_residual_pair(layers_[op.layer_idx].attn_mix, v_mix_tmp_, v_residual_,
+                                                       v_branch_, v_inj_, v_mixed_, v_inj_, q.streams, h, c.eps, stream);
+                } else {
+                    qwen4_mix_residual_pair(layers_[op.layer_idx].attn_mix, v_mix_tmp_, v_residual_,
+                                            v_mixed_, v_inj_, q.streams, h, c.eps, stream);
+                }
+                break;
+            case VerifyOpKind::SparseProjIn:
+                qwen4_sparse_attention_pair_proj_in(sparse_, layers_[op.layer_idx].qsa, v_sparse_tmp_, v_mixed_, stream);
+                break;
+            case VerifyOpKind::SparseProjOut:
+                qwen4_sparse_attention_pair_proj_out(sparse_, layers_[op.layer_idx].qsa, v_sparse_tmp_, v_branch_, stream);
+                break;
+            case VerifyOpKind::LinearAttn: {
+                auto& cache = seq.layers[op.layer_idx];
+                qwen4_linear_attention_pair(layers_[op.layer_idx].linear, v_lin_tmp_, v_mixed_, v_branch_,
+                                            cache.conv, cache.recurrent,
+                                            snap_conv_ + op.sub_idx * conv_elems,
+                                            snap_rec_ + op.sub_idx * rec_elems,
+                                            c.lin_k_heads, c.lin_v_heads, c.eps, stream);
+                break;
+            }
+            case VerifyOpKind::MlpMix:
+                qwen4_inject_and_mix_residual_pair(layers_[op.layer_idx].mlp_mix, v_mix_tmp_, v_residual_,
+                                                   v_branch_, v_inj_, v_mixed_, v_inj_, q.streams, h, c.eps, stream);
+                break;
+            case VerifyOpKind::MoeGpu:
+                qwen4_moe_pair(layers_[op.layer_idx].mlp, v_moe_tmp_, v_mixed_, v_branch_, host_logits_pair_,
+                               routes0_, routes1_, q.normalize_topk, stream, nullptr);
+                break;
+            case VerifyOpKind::InjectRes:
+                qwen4_inject_residual_seq(v_residual_, v_branch_, v_inj_, 2, q.streams, h, stream);
+                break;
+            case VerifyOpKind::FinalHead:
+                if (op.flag) {
+                    qwen4_inject_and_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_branch_, v_inj_,
+                                                       v_mixed_, nullptr, q.streams, h, c.eps, stream);
+                } else {
+                    qwen4_mix_residual_pair(final_mix_, v_mix_tmp_, v_residual_, v_mixed_, nullptr,
+                                            q.streams, h, c.eps, stream);
+                }
+                xsum32(v_mixed_, v_mix_tmp_.sums, 2 * h, stream);
+                gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,
+                            v_mixed_ + h, v_mix_tmp_.sums + h / 32, v_logits_ + c.vocab, stream);
+                break;
+            default:
+                (void)f;
+                break;
+        }
     }
 
     void rollback_to_t0(Sequence& seq, int pos) {
@@ -2417,26 +2624,43 @@ private:
         if (!prof_enabled_) return;
         if (prof_mtp_.count >= (force ? 1 : 100)) {
             const double inv = 1.0 / prof_mtp_.count;
-            const double gpu_sum = prof_mtp_.embed_ms + prof_mtp_.ple_ms + prof_mtp_.mix_ms +
-                                   prof_mtp_.lin_ms + prof_mtp_.sparse_ms + prof_mtp_.moe_vram_ms +
-                                   prof_mtp_.moe_off_ms + prof_mtp_.lm_head_ms;
-            std::fprintf(stderr,
-                         "[qwen4_prof] mtp cycles=%d wall=%.2fms (propose=%.2f verify_wall=%.2f [gpu=%.2f: emb=%.2f ple=%.2f mix=%.2f lin=%.2f qsa=%.2f moe_vram=%.2f moe_off=%.2f head=%.2f] sample=%.2f commit=%.2f)\n",
-                         prof_mtp_.count, prof_mtp_.wall_ms * inv, prof_mtp_.propose_ms * inv,
-                         prof_mtp_.verify_wall_ms * inv, gpu_sum * inv, prof_mtp_.embed_ms * inv,
-                         prof_mtp_.ple_ms * inv, prof_mtp_.mix_ms * inv, prof_mtp_.lin_ms * inv,
-                         prof_mtp_.sparse_ms * inv, prof_mtp_.moe_vram_ms * inv,
-                         prof_mtp_.moe_off_ms * inv, prof_mtp_.lm_head_ms * inv,
-                         prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
-            std::fprintf(stderr,
-                         "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f) "
-                         "sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
-                         prof_mtp_.qsa_proj_ms * inv, prof_mtp_.qsa_idx_ms * inv,
-                         prof_mtp_.qsa_gather_ms * inv, prof_mtp_.qsa_attn_ms * inv,
-                         prof_mtp_.moe_route_ms * inv, prof_mtp_.moe_exp_ms * inv,
-                         prof_mtp_.moe_shared_ms * inv,
-                         prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
-                         prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
+            if (prof_mtp_.graph_launches > 0) {
+                const double gpu_sum = prof_mtp_.graph_ms + prof_mtp_.ple_ms +
+                                       prof_mtp_.sparse_ms + prof_mtp_.moe_off_ms;
+                std::fprintf(stderr,
+                             "[qwen4_prof] mtp cycles=%d wall=%.2fms (propose=%.2f verify_wall=%.2f [gpu=%.2f: graph=%.2f(%zu) ple=%.2f qsa_core=%.2f moe_off=%.2f] sample=%.2f commit=%.2f)\n",
+                             prof_mtp_.count, prof_mtp_.wall_ms * inv, prof_mtp_.propose_ms * inv,
+                             prof_mtp_.verify_wall_ms * inv, gpu_sum * inv, prof_mtp_.graph_ms * inv,
+                             prof_mtp_.graph_launches, prof_mtp_.ple_ms * inv, prof_mtp_.sparse_ms * inv,
+                             prof_mtp_.moe_off_ms * inv, prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
+                std::fprintf(stderr,
+                             "[qwen4_prof_sub] qsa_core(idx=%.2f gather=%.2f attn=%.2f) sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
+                             prof_mtp_.qsa_idx_ms * inv, prof_mtp_.qsa_gather_ms * inv,
+                             prof_mtp_.qsa_attn_ms * inv,
+                             prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
+                             prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
+            } else {
+                const double gpu_sum = prof_mtp_.embed_ms + prof_mtp_.ple_ms + prof_mtp_.mix_ms +
+                                       prof_mtp_.lin_ms + prof_mtp_.sparse_ms + prof_mtp_.moe_vram_ms +
+                                       prof_mtp_.moe_off_ms + prof_mtp_.lm_head_ms;
+                std::fprintf(stderr,
+                             "[qwen4_prof] mtp cycles=%d wall=%.2fms (propose=%.2f verify_wall=%.2f [gpu=%.2f: emb=%.2f ple=%.2f mix=%.2f lin=%.2f qsa=%.2f moe_vram=%.2f moe_off=%.2f head=%.2f] sample=%.2f commit=%.2f)\n",
+                             prof_mtp_.count, prof_mtp_.wall_ms * inv, prof_mtp_.propose_ms * inv,
+                             prof_mtp_.verify_wall_ms * inv, gpu_sum * inv, prof_mtp_.embed_ms * inv,
+                             prof_mtp_.ple_ms * inv, prof_mtp_.mix_ms * inv, prof_mtp_.lin_ms * inv,
+                             prof_mtp_.sparse_ms * inv, prof_mtp_.moe_vram_ms * inv,
+                             prof_mtp_.moe_off_ms * inv, prof_mtp_.lm_head_ms * inv,
+                             prof_mtp_.sample_ms * inv, prof_mtp_.commit_ms * inv);
+                std::fprintf(stderr,
+                             "[qwen4_prof_sub] qsa(proj=%.2f idx=%.2f gather=%.2f attn=%.2f) moe(route=%.2f exp=%.2f shared=%.2f) "
+                             "sample(rows=%zu topk=%zu dense_fb=%zu tail_syncs=%zu)\n",
+                             prof_mtp_.qsa_proj_ms * inv, prof_mtp_.qsa_idx_ms * inv,
+                             prof_mtp_.qsa_gather_ms * inv, prof_mtp_.qsa_attn_ms * inv,
+                             prof_mtp_.moe_route_ms * inv, prof_mtp_.moe_exp_ms * inv,
+                             prof_mtp_.moe_shared_ms * inv,
+                             prof_mtp_.sample_rows, prof_mtp_.sample_topk_rows,
+                             prof_mtp_.sample_dense_fb, prof_mtp_.sample_tail_syncs);
+            }
             prof_mtp_ = {};
         }
         if (prof_plain_.count >= (force ? 1 : 100)) {
@@ -2467,13 +2691,105 @@ private:
         const int h = c.hidden, f = features();
         constexpr int threads = 256;
 
+        host_hidden_.clear();
+        const int pair[2] = {t0, t1};
+        check(cudaMemcpyAsync(v_tok_, pair, sizeof(pair), cudaMemcpyHostToDevice, stream));
+
+        if (graph_enabled_) {
+            if (seq.v_graphs.size() != verify_num_graphs_) {
+                seq.v_graphs.assign(verify_num_graphs_, nullptr);
+            }
+            size_t pc = 0, last_ev = 0;
+            if (prof_enabled_) {
+                prof_graph_spans_.clear();
+                prof_ple_spans_.clear();
+                prof_moe_off_spans_.clear();
+                prof_sparse_spans_.clear();
+            }
+            const size_t ple_elems = size_t(q.ple_taps - 1) * q.ple_dilation * f;
+            for (const auto& st : verify_steps_) {
+                if (st.is_graph) {
+                    const size_t gs = prof_rec(pc);
+                    capture_and_launch(seq.v_graphs[st.graph_idx], stream, [&]() {
+                        for (size_t k = st.begin; k < st.end; ++k) {
+                            exec_verify_static_op(seq, verify_ops_[k], stream);
+                        }
+                    });
+                    const size_t ge = prof_rec(pc);
+                    if (prof_enabled_) {
+                        prof_graph_spans_.push_back({gs, ge});
+                        last_ev = ge;
+                    }
+                    ++prof_mtp_.graph_launches;
+                } else {
+                    const auto& op = verify_ops_[st.begin];
+                    if (op.kind == VerifyOpKind::PleDyn) {
+                        const size_t ps = prof_rec(pc);
+                        seq.index->append(t0, rows0_);
+                        const auto idx_st = seq.index->state();
+                        std::copy(idx_st.begin(), idx_st.end(), snap_ngram_.begin());
+                        seq.index->append(t1, rows1_);
+                        qwen4_ple_pair(layers_[op.layer_idx].ple_weights, v_ple_tmp_, *ngrams_, rows0_, rows1_,
+                                       v_residual_, seq.layers[op.layer_idx].ple_history,
+                                       ple_elems ? (snap_ple_ + op.sub_idx * ple_elems) : nullptr,
+                                       q.streams, h, pos, c.eps, stream);
+                        const size_t pe = prof_rec(pc);
+                        if (prof_enabled_) {
+                            prof_ple_spans_.push_back({ps, pe});
+                            last_ev = pe;
+                        }
+                    } else if (op.kind == VerifyOpKind::SparseCoreDyn) {
+                        const size_t ss = prof_rec(pc);
+                        cuda::Qwen4SparseSubProf q_sp{};
+                        const cuda::Qwen4SparseSubProf* q_sp_ptr = nullptr;
+                        size_t qi0 = 0, qg0 = 0, qa0 = 0, qi1 = 0, qg1 = 0, qa1 = 0;
+                        if (prof_enabled_) {
+                            qi0 = prof_alloc(pc); qg0 = prof_alloc(pc); qa0 = prof_alloc(pc);
+                            qi1 = prof_alloc(pc); qg1 = prof_alloc(pc); qa1 = prof_alloc(pc);
+                            if (qa1 > ss) {
+                                q_sp = {nullptr, prof_events_[qi0], prof_events_[qg0], prof_events_[qa0],
+                                        prof_events_[qi1], prof_events_[qg1], prof_events_[qa1]};
+                                q_sp_ptr = &q_sp;
+                                prof_sparse_spans_.push_back({ss, qi0, qg0, qa0, qi1, qg1, qa1});
+                                last_ev = qa1;
+                            }
+                        }
+                        qwen4_sparse_attention_pair_core(
+                            sparse_, layers_[op.layer_idx].qsa, seq.layers[op.layer_idx].qsa,
+                            sparse_tmp_, v_sparse_tmp_, snap_index_sum_ + op.sub_idx * q.index_dim,
+                            pos, stream, 0, q_sp_ptr);
+                    } else if (op.kind == VerifyOpKind::MoeHostDyn) {
+                        const size_t ms = prof_rec(pc);
+                        qwen4_moe_pair(layers_[op.layer_idx].mlp, v_moe_tmp_, v_mixed_, v_branch_,
+                                       host_logits_pair_, routes0_, routes1_, q.normalize_topk, stream, nullptr);
+                        const size_t me = prof_rec(pc);
+                        if (prof_enabled_) {
+                            prof_moe_off_spans_.push_back({ms, me});
+                            last_ev = me;
+                        }
+                    }
+                }
+            }
+            if (prof_enabled_ && last_ev > 0) {
+                check(cudaEventSynchronize(prof_events_[last_ev]));
+                for (const auto& sp : prof_graph_spans_) prof_mtp_.graph_ms += prof_elapsed(sp.s, sp.e);
+                for (const auto& sp : prof_ple_spans_) prof_mtp_.ple_ms += prof_elapsed(sp.s, sp.e);
+                for (const auto& sp : prof_moe_off_spans_) prof_mtp_.moe_off_ms += prof_elapsed(sp.s, sp.e);
+                for (const auto& sp : prof_sparse_spans_) {
+                    prof_mtp_.sparse_ms += prof_elapsed(sp.start, sp.attn1);
+                    prof_mtp_.qsa_idx_ms += prof_elapsed(sp.start, sp.idx0) + prof_elapsed(sp.attn0, sp.idx1);
+                    prof_mtp_.qsa_gather_ms += prof_elapsed(sp.idx0, sp.gather0) + prof_elapsed(sp.idx1, sp.gather1);
+                    prof_mtp_.qsa_attn_ms += prof_elapsed(sp.gather0, sp.attn0) + prof_elapsed(sp.gather1, sp.attn1);
+                }
+            }
+            seq.position += 2;
+            return;
+        }
+
         size_t pc = 0;
         if (prof_enabled_) prof_layers_.resize(layers_.size());
         const size_t e_start = prof_rec(pc);
 
-        host_hidden_.clear();
-        const int pair[2] = {t0, t1};
-        check(cudaMemcpyAsync(v_tok_, pair, sizeof(pair), cudaMemcpyHostToDevice, stream));
         embed(embeddings_, v_tok_, v_branch_, stream);
         embed(embeddings_, v_tok_ + 1, v_branch_ + h, stream);
         broadcast_streams_seq<<<dim3((h + threads - 1) / threads, 2), threads, 0, stream>>>(

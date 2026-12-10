@@ -114,4 +114,17 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                                  float* snap_index_sum, int pos0, cudaStream_t stream,
                                  int rope_offset = 0, const Qwen4SparseSubProf* sub_prof = nullptr);
 
+// Split entry points for segmented CUDA Graph capture of qwen4_sparse_attention_pair:
+// proj_in (Q/K/V/idx_qk projections) and proj_out (out projection) are static-shape;
+// core runs position-dependent KV/index/sort/flash-attn dynamically outside graphs.
+void qwen4_sparse_attention_pair_proj_in(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                         const Qwen4SparseScratch& pair_tmp, const float* input, cudaStream_t stream);
+void qwen4_sparse_attention_pair_core(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                      const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                      const Qwen4SparseScratch& pair_tmp, float* snap_index_sum,
+                                      int pos0, cudaStream_t stream, int rope_offset = 0,
+                                      const Qwen4SparseSubProf* sub_prof = nullptr);
+void qwen4_sparse_attention_pair_proj_out(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                          const Qwen4SparseScratch& pair_tmp, float* output, cudaStream_t stream);
+
 } // namespace qv::cuda

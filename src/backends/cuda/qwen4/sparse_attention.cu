@@ -1056,11 +1056,8 @@ void qwen4_sparse_attention(const Qwen4SparseConfig& c, const Qwen4SparseWeights
     gemv_q(w.out, tmp.mixed, tmp.sums, output, nullptr, stream);
 }
 
-void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
-                                 const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
-                                 const Qwen4SparseScratch& pair_tmp, const float* input, float* output,
-                                 float* snap_index_sum, int pos0, cudaStream_t stream,
-                                 int rope_offset, const Qwen4SparseSubProf* sub_prof) {
+static void validate_sparse_pair(const Qwen4SparseConfig& c, const Qwen4SparseState& state,
+                                 const Qwen4SparseScratch& single_tmp, int pos0) {
     constexpr int threads = 256;
     if (pos0 < 0 || pos0 + 2 > state.capacity || c.kv_heads <= 0 || c.heads <= 0 || c.heads % c.kv_heads ||
         c.head_dim <= 0 || c.head_dim > threads || c.index_dim <= 0 || c.index_dim > threads ||
@@ -1075,9 +1072,11 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
     if (kv_quant && (!single_tmp.gathered_k || !single_tmp.gathered_v)) {
         throw std::invalid_argument("quantized Qwen4 KV cache requires gathered_k/gathered_v buffers");
     }
+}
 
+void qwen4_sparse_attention_pair_proj_in(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                         const Qwen4SparseScratch& pair_tmp, const float* input, cudaStream_t stream) {
     const int kv_width = c.kv_heads * c.head_dim;
-    const int a = c.heads * c.head_dim;
     const int in_k = w.q.K;
     const int q_n = w.q.N;
     const int idx_n = w.index_qk.N;
@@ -1089,7 +1088,19 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
                      input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.k + kv_width, pair_tmp.v + kv_width, stream);
     gemv_q_pair(w.index_qk, input, pair_tmp.sums, pair_tmp.index_qk,
                 input + in_k, pair_tmp.sums + in_k / 32, pair_tmp.index_qk + idx_n, stream);
-    if (sub_prof && sub_prof->e_proj_in) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_proj_in, stream));
+}
+
+void qwen4_sparse_attention_pair_core(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                      const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                      const Qwen4SparseScratch& pair_tmp, float* snap_index_sum,
+                                      int pos0, cudaStream_t stream, int rope_offset,
+                                      const Qwen4SparseSubProf* sub_prof) {
+    constexpr int threads = 256;
+    validate_sparse_pair(c, state, single_tmp, pos0);
+    const int kv_width = c.kv_heads * c.head_dim;
+    const int a = c.heads * c.head_dim;
+    const int q_n = w.q.N;
+    const int idx_n = w.index_qk.N;
 
     const int keep = c.budget / c.group;
     const int groups0 = (pos0 + 1) / c.group;
@@ -1250,10 +1261,27 @@ void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWe
             if (sub_prof && sub_prof->e_attn1) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_attn1, stream));
         }
     }
+}
 
+void qwen4_sparse_attention_pair_proj_out(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                          const Qwen4SparseScratch& pair_tmp, float* output, cudaStream_t stream) {
+    const int a = c.heads * c.head_dim;
     xsum32(pair_tmp.mixed, pair_tmp.sums, 2 * a, stream);
     gemv_q_pair(w.out, pair_tmp.mixed, pair_tmp.sums, output,
                 pair_tmp.mixed + a, pair_tmp.sums + a / 32, output + w.out.N, stream);
+}
+
+void qwen4_sparse_attention_pair(const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,
+                                 const Qwen4SparseState& state, const Qwen4SparseScratch& single_tmp,
+                                 const Qwen4SparseScratch& pair_tmp, const float* input, float* output,
+                                 float* snap_index_sum, int pos0, cudaStream_t stream,
+                                 int rope_offset, const Qwen4SparseSubProf* sub_prof) {
+    validate_sparse_pair(c, state, single_tmp, pos0);
+    qwen4_sparse_attention_pair_proj_in(c, w, pair_tmp, input, stream);
+    if (sub_prof && sub_prof->e_proj_in) QV_CUDA_CHECK(cudaEventRecord(sub_prof->e_proj_in, stream));
+    qwen4_sparse_attention_pair_core(c, w, state, single_tmp, pair_tmp, snap_index_sum, pos0, stream,
+                                     rope_offset, sub_prof);
+    qwen4_sparse_attention_pair_proj_out(c, w, pair_tmp, output, stream);
 }
 
 void qwen4_sparse_attention_seq(LinearPrefill& lp, const Qwen4SparseConfig& c, const Qwen4SparseWeights& w,

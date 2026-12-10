@@ -1098,6 +1098,68 @@ int main() try {
                        eng_emb->device_bytes_weights() < eng_ref->device_bytes_weights() &&
                        g_emb0 == g_ref0 && g_emb == g_ref && emb_diff == 0.0);
         }
+
+        // 9f: Segmented CUDA Graph parity vs eager (greedy, T=1.0 spec, L1/L2 checkpoint restore)
+        {
+            set_env_var("QV_QWEN4_GRAPH", "0");
+            auto eng_eg = qv::make_cuda_engine(mf, o_full);
+            set_env_var("QV_QWEN4_GRAPH", "1");
+            auto eng_gr = qv::make_cuda_engine(mf, o_full);
+            set_env_var("QV_QWEN4_GRAPH", "");
+
+            eng_eg->reset();
+            eng_eg->prefill(prompt.data(), T, 0);
+            int g0_eg = eng_eg->argmax();
+            std::vector<int> g_eg;
+            eng_eg->decode_greedy(g0_eg, T, 16, g_eg, false);
+            eng_eg->step(g_eg.back(), T + 16);
+            std::vector<float> l_eg;
+            eng_eg->logits(l_eg);
+
+            eng_gr->reset();
+            eng_gr->prefill(prompt.data(), T, 0);
+            std::vector<uint8_t> ckpt_l1, ckpt_l2;
+            const bool saved_l1 = eng_gr->save_checkpoint(ckpt_l1);
+            const bool saved_l2 = eng_gr->save_kv_prefix(ckpt_l2, T);
+            int g0_gr = eng_gr->argmax();
+            std::vector<int> g_gr;
+            eng_gr->decode_greedy(g0_gr, T, 16, g_gr, false);
+            eng_gr->step(g_gr.back(), T + 16);
+            std::vector<float> l_gr;
+            eng_gr->logits(l_gr);
+            const double gr_diff = max_abs_diff(l_eg, l_gr);
+            std::printf("    CUDA Graph greedy max_diff=%.3e\n", gr_diff);
+            check_cond("CUDA Graph greedy MTP bit-exact == eager",
+                       g0_gr == g0_eg && g_gr == g_eg && gr_diff == 0.0);
+
+            qv::SpecSamplingParams sp_g;
+            sp_g.temperature = 1.0f;
+            sp_g.top_k = 20;
+            sp_g.top_p = 0.95f;
+            sp_g.min_p = 0.0f;
+            sp_g.seed = 777;
+            eng_eg->reset();
+            eng_eg->prefill(prompt.data(), T, 0);
+            std::vector<int> sg_eg, sg_gr;
+            eng_eg->decode_speculative(eng_eg->argmax(), T, 16, sp_g, sg_eg);
+            eng_gr->reset();
+            eng_gr->prefill(prompt.data(), T, 0);
+            eng_gr->decode_speculative(eng_gr->argmax(), T, 16, sp_g, sg_gr);
+            check_cond("CUDA Graph T=1.0 top_k=20 top_p=0.95 exact == eager", sg_gr == sg_eg);
+
+            eng_gr->reset();
+            const bool rest_ok = saved_l1 && saved_l2 &&
+                                 eng_gr->restore_kv_prefix(ckpt_l2) &&
+                                 eng_gr->restore_checkpoint(ckpt_l1);
+            std::vector<int> g_gr2;
+            eng_gr->decode_greedy(g0_gr, T, 16, g_gr2, false);
+            eng_gr->step(g_gr2.back(), T + 16);
+            std::vector<float> l_gr2;
+            eng_gr->logits(l_gr2);
+            const double rest_diff = max_abs_diff(l_gr, l_gr2);
+            check_cond("CUDA Graph valid across L1/L2 checkpoint restore",
+                       rest_ok && g_gr2 == g_gr && rest_diff == 0.0);
+        }
     }
 
     // 9e: Direct kernel parity for split MoE GEMVs (incl. K=512), zero-stack parallel routing,

@@ -706,8 +706,8 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
         float* act1 = tmp.activated + ew;
         float* as0 = tmp.act_sums;
         float* as1 = tmp.act_sums + ew / 32;
-        gemv_q_pair(w.shared_gate_proj, x0, s0, gu0, x1, s1, gu1, stream);
-        gemv_q_pair(w.shared_up_proj, x0, s0, gu0 + shared_width, x1, s1, gu1 + shared_width, stream);
+        gemv_q_pair_dual(w.shared_gate_proj, w.shared_up_proj, x0, s0, gu0, gu0 + shared_width,
+                         x1, s1, gu1, gu1 + shared_width, stream);
         silu_mul_pair_kernel<<<dim3((shared_width + threads - 1) / threads, 2), threads, 0, stream>>>(
             gu0, gu1, act0, as0, act1, as1, shared_width);
         gemv_q_pair(w.shared_down_proj, act0, as0, g.shared_dn, act1, as1, g.shared_dn + hidden, stream);
