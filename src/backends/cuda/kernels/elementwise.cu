@@ -646,4 +646,33 @@ void sample_draft_gpu(const float* logits, int n, const GpuDraftParams& p, uint6
                                                      d_q_id, d_q_prob, d_q_cnt, d_draft_out);
 }
 
+__global__ void apply_logit_deltas_kernel(float* __restrict__ logits, int n,
+                                          const int* __restrict__ d_ids,
+                                          const float* __restrict__ d_deltas, int count) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const int id = d_ids[i];
+        if (id >= 0 && id < n) logits[id] += d_deltas[i];
+    }
+}
+
+void apply_logit_deltas(float* logits, int n, const int* d_ids, const float* d_deltas, int count, cudaStream_t s) {
+    if (count <= 0 || !d_ids || !d_deltas) return;
+    apply_logit_deltas_kernel<<<(count + 255) / 256, 256, 0, s>>>(logits, n, d_ids, d_deltas, count);
+}
+
+__global__ void apply_logit_ban_mask_kernel(float* __restrict__ logits, int n,
+                                            const uint32_t* __restrict__ d_mask) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int row = blockIdx.y;
+    if (idx < n && ((d_mask[idx >> 5] >> (idx & 31)) & 1u)) {
+        logits[size_t(row) * n + idx] = -INFINITY;
+    }
+}
+
+void apply_logit_ban_mask(float* logits, int n, int n_rows, const uint32_t* d_mask, cudaStream_t s) {
+    if (n <= 0 || n_rows <= 0 || !d_mask) return;
+    apply_logit_ban_mask_kernel<<<dim3((n + 255) / 256, n_rows), 256, 0, s>>>(logits, n, d_mask);
+}
+
 }  // namespace qv::cuda

@@ -1217,7 +1217,7 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             const bool mtp_gram = o.mtp && o.mtp_grammar && gmask && eng->has_constrained_mtp();
             bool argmax_ok = t.sp.engine_argmax_ok() && !grammar_active_init;  // fetch()/finish() fast argmax (never bypasses active grammar)
             bool chunk_greedy_ok = t.sp.engine_argmax_ok() && (!grammar_active_init || mtp_gram);
-            bool spec_ok = !t.sp.engine_argmax_ok() && t.sp.speculative_ok() && eng->has_speculative_decode() && (!grammar_active_init || mtp_gram)
+            bool spec_ok = !t.sp.engine_argmax_ok() && t.sp.speculative_ok(eng->has_speculative_dry()) && eng->has_speculative_decode() && (!grammar_active_init || mtp_gram)
                            // A lazy grammar that fires inside a speculative round needs a rollback; without a fast state save that is a
                            // full re-prefill (4 s at 8K context), so such requests stay on the plain path unless --mtp-grammar handles it.
                            && (!gmask || mtp_gram || eng->has_state_save());
@@ -1495,6 +1495,19 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                             ssp.min_p = has_sampler("min_p") ? t.sp.min_p : 0.0f;
                             ssp.min_keep = t.sp.min_keep;
                             ssp.seed = sampler.next_seed();
+                            if (has_sampler("dry") && t.sp.dry_multiplier > 0.0f && t.sp.dry_base >= 1.0f && t.sp.dry_penalty_last_n != 0) {
+                                ssp.dry.multiplier = t.sp.dry_multiplier;
+                                ssp.dry.base = t.sp.dry_base;
+                                ssp.dry.allowed_length = t.sp.dry_allowed_length;
+                                ssp.dry.penalty_last_n = t.sp.dry_penalty_last_n;
+                                ssp.dry.breaker_ids.reserve(t.sp.dry_breaker_tokens.size());
+                                for (const auto& br : t.sp.dry_breaker_tokens) {
+                                    if (!br.empty()) ssp.dry.breaker_ids.push_back(br[0]);
+                                }
+                                const size_t keep = t.sp.dry_penalty_last_n < 0 ? cached_.size()
+                                    : std::min(cached_.size(), (size_t)t.sp.dry_penalty_last_n);
+                                ssp.dry.history.assign(cached_.end() - (ptrdiff_t)keep, cached_.end());
+                            }
                             EngOp op(*this, sid);
                             if (la_saved) eng->state_save();
                             if (tc_owned) eng->decode_speculative_constrained(tk, (int)la_base_pos, room, ssp, lookahead, tc_owned.get());

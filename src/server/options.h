@@ -28,6 +28,7 @@ struct Options {
     int64_t weight_vram_mb = -1;  // --weight-vram-mb N: max VRAM MiB for Qwen4 weights (-1 = auto / env)
     int ngram_preload = -1;       // --ngram-preload [on|off|auto] / --no-ngram-preload (-1 = unset / env -> auto, 0 = off, 1 = force, 2 = auto)
     int ngram_mlock = -1;         // --ngram-mlock / --no-ngram-mlock (-1 = default ON / env)
+    int qwen4_no_asian_tokens = -1;     // --qwen4-no-asian-tokens / --no-qwen4-no-asian-tokens (Qwen4 only: -1 = unset / env QV_QWEN4_NO_ASIAN_TOKENS -> off, 0 = off, 1 = on)
     bool mtp = false;
     int mtp_depth = 1;
     int mtp_max_ctx = 65536;           // plain decode instead of MTP once the context exceeds this many tokens (0 = never switch); not applied under --mtp-grammar tool turns

@@ -26,6 +26,7 @@ struct EngineOptions {
     int64_t weight_vram_mb = -1;  // Qwen4 CUDA: max VRAM MiB for weights (-1 = unset / env QV_QWEN4_WEIGHT_VRAM_MIB)
     int ngram_preload = -1;       // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_PRELOAD (default auto), 0 = off, 1 = force preload, 2 = auto (preload if MemAvailable >= size + 1024 MiB)
     int ngram_mlock = -1;         // Qwen4: -1 = unset / env QV_QWEN4_NGRAM_MLOCK (default ON when n-gram is preloaded), 0 = off, 1 = on
+    std::vector<uint32_t> logit_ban_mask;  // Qwen4 CUDA: optional static bitmask ((vocab+31)/32 words; bit=1 -> -INF logit)
     // CUDA backend, eval only: if set, prefill() computes the logits of EVERY row and calls this with (position, vocab logits)
     std::function<void(int, const float*)> row_logits;
     bool dump_hidden = false;  // record residual stream after embed + each layer (debug / golden tests)
@@ -58,6 +59,7 @@ class Engine {
     virtual void decode_greedy(int first, int start_pos, int n, std::vector<int>& out, bool use_graph) = 0;
     // Lossless speculative sampling of n tokens (temperature > 0).
     virtual bool has_speculative_decode() const { return false; }
+    virtual bool has_speculative_dry() const { return false; }
     virtual void decode_speculative(int first, int start_pos, int n, const SpecSamplingParams& sp, std::vector<int>& out) {
         (void)first; (void)start_pos; (void)n; (void)sp; (void)out;
         throw std::runtime_error("this engine does not support speculative sampling");

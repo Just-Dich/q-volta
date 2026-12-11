@@ -267,6 +267,12 @@ public:
         ngram_len_ = ngrams_ ? int(ngrams_->make_index().state().size()) : 0;
 
         allocate_workspaces();
+        if (!opt_.logit_ban_mask.empty()) {
+            const size_t words = (size_t(cfg_.vocab) + 31) / 32;
+            d_ban_mask_ = state_.alloc<uint32_t>(words);
+            const size_t copy_words = std::min(words, opt_.logit_ban_mask.size());
+            check(cudaMemcpy(d_ban_mask_, opt_.logit_ban_mask.data(), copy_words * sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
         if (opt_.mtp) build_verify_plan();
 
         if (opt_.max_ctx >= 32768) {
@@ -404,6 +410,7 @@ public:
     }
 
     bool has_speculative_decode() const override { return opt_.mtp; }
+    bool has_speculative_dry() const override { return opt_.mtp; }
     bool has_constrained_mtp() const override { return opt_.mtp; }
 
     void decode_greedy(int first, int pos, int count, std::vector<int>& out, bool) override {
@@ -560,12 +567,30 @@ public:
         const auto stream = stream_.value;
         std::mt19937_64 rng(sp.seed);
 
+        const bool dry_on = sp.dry.multiplier > 0.0f && sp.dry.base >= 1.0f && sp.dry.penalty_last_n != 0;
+        if (dry_on) {
+            dry_hist_ = sp.dry.history;
+            dry_hist_.reserve(sp.dry.history.size() + size_t(n) + 2);
+        }
+
         if (!opt_.mtp) {
             SpecDist dist;
             int tok = first;
             for (int i = 0; i < n; ++i) {
+                if (dry_on) {
+                    dry_hist_.push_back(tok);
+                    compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
+                                          sp.dry.multiplier, sp.dry.base,
+                                          sp.dry.allowed_length, sp.dry.penalty_last_n,
+                                          sp.dry.breaker_ids, dry_d0_);
+                }
                 forward(tok, start_pos + i, true, false);
                 logits(h_sfull_);
+                if (dry_on) {
+                    for (const auto& [tid, d] : dry_d0_) {
+                        if (tid >= 0 && tid < V) h_sfull_[tid] += d;
+                    }
+                }
                 build_dist_dense(h_sfull_.data(), V, sp, dist, tc);
                 tok = sample_dist(dist, rng);
                 if (tc) (void)tc->try_accept(tok);
@@ -597,9 +622,17 @@ public:
         SpecDist q_dist, p0, p1;
 
         while (produced < n) {
+            if (dry_on) {
+                dry_hist_.push_back(cur);
+                compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
+                                      sp.dry.multiplier, sp.dry.base,
+                                      sp.dry.allowed_length, sp.dry.penalty_last_n,
+                                      sp.dry.breaker_ids, dry_d0_);
+            }
             const int rem = n - produced;
             if (p == 0 || p + 2 > opt_.max_ctx || rem < 2) {
                 forward(cur, p, true, false);
+                if (dry_on && !dry_d0_.empty()) apply_dry_gpu(seq.logits, dry_d0_, 0, stream);
                 build_dists_from_gpu(seq.logits, 1, sp, &p0, tc);
                 const int tok = sample_dist(p0, rng);
                 if (tc) (void)tc->try_accept(tok);
@@ -615,6 +648,7 @@ public:
             using Clock = std::chrono::steady_clock;
             auto tp0 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             mtp_step(seq, cur, seq.last_hidden, p - 1, true);
+            if (dry_on && !dry_d0_.empty()) apply_dry_gpu(mtp_logits_, dry_d0_, 0, stream);
             sample_draft_gpu(mtp_logits_, V, gp, rng(), d_scand_id_, d_scand_val_, d_smeta_,
                              d_dq_id_, d_dq_prob_, d_dq_cnt_, d_draft_, stream);
             check(cudaMemcpyAsync(h_draft_, d_draft_, sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -634,6 +668,16 @@ public:
                       [](const auto& a, const auto& b) { return a.first < b.first; });
 
             verify_pair(cur, draft, p);
+            if (dry_on) {
+                if (!dry_d0_.empty()) apply_dry_gpu(v_logits_, dry_d0_, 0, stream);
+                dry_hist_.push_back(draft);
+                compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
+                                      sp.dry.multiplier, sp.dry.base,
+                                      sp.dry.allowed_length, sp.dry.penalty_last_n,
+                                      sp.dry.breaker_ids, dry_d1_);
+                dry_hist_.pop_back();
+                if (!dry_d1_.empty()) apply_dry_gpu(v_logits_ + V, dry_d1_, 1, stream);
+            }
             auto tp2 = prof_enabled_ ? Clock::now() : Clock::time_point{};
             ProfStats* prof_ptr = prof_enabled_ ? &prof_mtp_ : nullptr;
             if (exact_topk || margin >= 0.0f) extract_gpu_rows(v_logits_, 2, margin, exact_topk, prof_ptr);
@@ -661,6 +705,7 @@ public:
                         break;
                     }
                 }
+                if (dry_on) dry_hist_.push_back(draft);
                 build_dist_for_row(v_logits_, 1, margin, exact_topk, sp, tc, p1, prof_ptr);
                 const int bonus = sample_dist(p1, rng);
                 if (tc) (void)tc->try_accept(bonus);
@@ -1078,6 +1123,8 @@ private:
     // 2-token MTP verify & speculative sampling state (allocated only when opt_.mtp)
     static constexpr int SPEC_MAX_CAND = 4096;
     static constexpr int SPEC_FAST_SLICE = 64;
+    static constexpr int DRY_MAX_DELTAS = 512;
+    uint32_t* d_ban_mask_ = nullptr;
     Qwen4GatedResidualScratch v_mix_tmp_{};
     Qwen4MoeScratch v_moe_tmp_{};
     Qwen4LinearAttentionScratch v_lin_tmp_{};
@@ -1091,6 +1138,10 @@ private:
     CandMeta *d_smeta_ = nullptr, *h_smeta_ = nullptr;
     int *h_scand_id_ = nullptr, *h_dq_id_ = nullptr, *h_dq_cnt_ = nullptr, *h_draft_ = nullptr;
     float *h_scand_val_ = nullptr, *h_dq_prob_ = nullptr;
+    int *d_dry_id_ = nullptr, *h_dry_id_ = nullptr;
+    float *d_dry_val_ = nullptr, *h_dry_val_ = nullptr;
+    std::vector<std::pair<int, float>> dry_d0_, dry_d1_;
+    std::vector<int> dry_hist_;
 
     // Batched prefill state (lazily allocated)
     CudaStorage pf_storage_;
@@ -1905,6 +1956,10 @@ private:
             (void)host_cache_.alloc<float>(DRAFT_MAX_CAND, &h_dq_prob_);
             (void)host_cache_.alloc<int>(1, &h_dq_cnt_);
             (void)host_cache_.alloc<int>(1, &h_draft_);
+            d_dry_id_ = state_.alloc<int>(2 * DRY_MAX_DELTAS);
+            d_dry_val_ = state_.alloc<float>(2 * DRY_MAX_DELTAS);
+            (void)host_cache_.alloc<int>(2 * DRY_MAX_DELTAS, &h_dry_id_);
+            (void)host_cache_.alloc<float>(2 * DRY_MAX_DELTAS, &h_dry_val_);
         }
 
         size_t max_gu_q = 0, max_gu_sm = 0, max_dn_q = 0, max_dn_sm = 0;
@@ -2348,6 +2403,7 @@ private:
             qwen4_mix_residual(final_mix_, mix_tmp_, residual_, mixed_, nullptr, q.streams, h, c.eps, stream);
             xsum32(mixed_, mix_tmp_.sums, h, stream);
             gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+            if (d_ban_mask_) apply_logit_ban_mask(seq.logits, c.vocab, 1, d_ban_mask_, stream);
         }
         if (opt_.mtp) {
             mtp_prefill_chunk(seq, tokens, n, pos0);
@@ -2368,6 +2424,25 @@ private:
     static bool use_exact_topk(const SpecSamplingParams& sp) {
         const int need_k = std::max(sp.top_k, std::max(1, sp.min_keep));
         return sp.temperature > 0.0f && sp.top_k > 0 && need_k <= SPEC_FAST_SLICE;
+    }
+
+    void apply_dry_gpu(float* d_logits, const std::vector<std::pair<int, float>>& deltas, int slot, cudaStream_t stream) {
+        if (deltas.empty()) return;
+        for (size_t off = 0; off < deltas.size(); off += DRY_MAX_DELTAS) {
+            if (off > 0) sync();
+            const int cnt = int(std::min<size_t>(DRY_MAX_DELTAS, deltas.size() - off));
+            int* hid = h_dry_id_ + size_t(slot) * DRY_MAX_DELTAS;
+            float* hval = h_dry_val_ + size_t(slot) * DRY_MAX_DELTAS;
+            for (int i = 0; i < cnt; ++i) {
+                hid[i] = deltas[off + size_t(i)].first;
+                hval[i] = deltas[off + size_t(i)].second;
+            }
+            int* did = d_dry_id_ + size_t(slot) * DRY_MAX_DELTAS;
+            float* dval = d_dry_val_ + size_t(slot) * DRY_MAX_DELTAS;
+            check(cudaMemcpyAsync(did, hid, size_t(cnt) * sizeof(int), cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(dval, hval, size_t(cnt) * sizeof(float), cudaMemcpyHostToDevice, stream));
+            apply_logit_deltas(d_logits, cfg_.vocab, did, dval, cnt, stream);
+        }
     }
 
     void extract_gpu_rows(const float* d_logits_base, int n_rows, float margin,
@@ -2488,6 +2563,7 @@ private:
             qwen4_mix_residual(mtp_mix_, mix_tmp_, residual_, mtp_head_input_, nullptr, streams, h, eps, stream);
             xsum32(mtp_head_input_, mtp_head_sums_, h, stream);
             gemv_q(lm_head_, mtp_head_input_, mtp_head_sums_, mtp_logits_, nullptr, stream);
+            if (d_ban_mask_) apply_logit_ban_mask(mtp_logits_, cfg_.vocab, 1, d_ban_mask_, stream);
         };
         if (graph_enabled_ && can_capture_moe(layer.mlp, false)) {
             capture_and_launch(seq.mtp_post_propose_graph, stream, run_post);
@@ -2643,6 +2719,7 @@ private:
                 xsum32(v_mixed_, v_mix_tmp_.sums, 2 * h, stream);
                 gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,
                             v_mixed_ + h, v_mix_tmp_.sums + h / 32, v_logits_ + c.vocab, stream);
+                if (d_ban_mask_) apply_logit_ban_mask(v_logits_, c.vocab, 2, d_ban_mask_, stream);
                 break;
             default:
                 (void)f;
@@ -3060,6 +3137,7 @@ private:
         const size_t e_fmix = prof_rec(pc);
         gemv_q_pair(lm_head_, v_mixed_, v_mix_tmp_.sums, v_logits_,
                     v_mixed_ + h, v_mix_tmp_.sums + h / 32, v_logits_ + c.vocab, stream);
+        if (d_ban_mask_) apply_logit_ban_mask(v_logits_, c.vocab, 2, d_ban_mask_, stream);
         const size_t e_head = prof_rec(pc);
         if (prof_enabled_) {
             accumulate_gpu_prof(prof_mtp_, e_start, e_emb, e_fmix, e_head, e_head, true);
@@ -3175,6 +3253,10 @@ private:
                             mtp_head_input_, mtp_head_sums_, mtp_logits_, stream);
             } else {
                 gemv_q(lm_head_, mixed_, mix_tmp_.sums, seq.logits, nullptr, stream);
+            }
+            if (d_ban_mask_) {
+                apply_logit_ban_mask(seq.logits, c.vocab, 1, d_ban_mask_, stream);
+                if (proposed) apply_logit_ban_mask(mtp_logits_, c.vocab, 1, d_ban_mask_, stream);
             }
             const size_t e_head = p_active ? prof_rec(pc) : 0;
             if (p_active) {

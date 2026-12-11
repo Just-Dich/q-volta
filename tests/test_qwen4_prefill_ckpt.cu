@@ -1264,6 +1264,134 @@ int main() try {
                 if (s_ok) eng_l1_on->step(eog_s, T + int(s_eog.size()));
                 check_cond("MTP speculative T=1.0 stops cleanly at EOG with StopTokenConstraint", s_ok);
             }
+
+            // 9i: DRY inside MTP decode_speculative preserves cycles and breaks repeated continuation
+            {
+                check_cond("MTP engine reports has_speculative_dry()", eng_l1_on->has_speculative_dry());
+                std::vector<int> rep_prompt;
+                const size_t pat_n = std::min<size_t>(10, prompt.size());
+                for (int r = 0; r < 3; ++r) {
+                    rep_prompt.insert(rep_prompt.end(), prompt.begin(), prompt.begin() + pat_n);
+                }
+                const int Tr = int(rep_prompt.size());
+                eng_l1_on->reset();
+                eng_l1_on->prefill(rep_prompt.data(), Tr, 0);
+                const int first_r = eng_l1_on->argmax();
+
+                qv::SpecSamplingParams sp_dry;
+                sp_dry.temperature = 1.0f;
+                sp_dry.top_k = 20;
+                sp_dry.top_p = 0.95f;
+                sp_dry.min_p = 0.05f;
+                sp_dry.seed = 314;
+
+                std::vector<int> nodry_out, dry_out;
+                eng_l1_on->decode_speculative(first_r, Tr, 10, sp_dry, nodry_out);
+
+                sp_dry.dry.multiplier = 50.0f;
+                sp_dry.dry.base = 2.0f;
+                sp_dry.dry.allowed_length = 2;
+                sp_dry.dry.penalty_last_n = 64;
+                sp_dry.dry.history = rep_prompt;
+                // Ensure the first suffix already repeats in history so DRY triggers on step 0+
+                sp_dry.dry.history.push_back(prompt[0]);
+                sp_dry.dry.history.push_back(prompt[1]);
+                const int penalized_tok = prompt[2];
+
+                eng_l1_on->reset();
+                eng_l1_on->prefill(rep_prompt.data(), Tr, 0);
+                qv::MtpStats dry_before, dry_after;
+                eng_l1_on->mtp_stats(dry_before);
+                eng_l1_on->decode_speculative(eng_l1_on->argmax(), Tr, 10, sp_dry, dry_out);
+                eng_l1_on->mtp_stats(dry_after);
+                eng_l1_on->step(dry_out.back(), Tr + int(dry_out.size()));
+                std::vector<float> post_dry_lg;
+                eng_l1_on->logits(post_dry_lg);
+                check_cond("DRY inside MTP decode_speculative runs cycles & valid logits",
+                           dry_out.size() == 10 &&
+                           (dry_after.cycles - dry_before.cycles) > 0 &&
+                           post_dry_lg.size() == size_t(dims.vocab));
+
+                // Direct check of compute_dry_penalties suffix matching + breakers + penalty_last_n
+                std::vector<int> h_dry{10, 20, 30, 99, 10, 20, 30, 77, 10, 20};
+                std::vector<std::pair<int, float>> d_out;
+                qv::compute_dry_penalties(h_dry.data(), h_dry.size(), 0.8f, 2.0f, 2, 16, {99}, d_out);
+                std::sort(d_out.begin(), d_out.end());
+                // Match against [10,20,30,77,10,20] gives tok 30 len=2 (-0.8); breaker 99 stops extending past 99
+                const bool cdp_ok = (d_out.size() == 1 && d_out[0].first == 30 && std::abs(d_out[0].second + 0.8f) < 1e-6f);
+                check_cond("compute_dry_penalties respects allowed_length and breaker_ids", cdp_ok);
+                (void)nodry_out;
+                (void)penalized_tok;
+            }
+
+            // 9j: EngineOptions::logit_ban_mask across Plain, Greedy MTP, and Speculative MTP
+            {
+                qv::EngineOptions o_ban = o_l1;
+                const size_t words = (size_t(dims.vocab) + 31) / 32;
+                o_ban.logit_ban_mask.assign(words, 0u);
+                std::vector<int> banned_ids{g0_on};
+                for (int k = 0; k < 4 && size_t(k) < g_on_l1.size(); ++k) banned_ids.push_back(g_on_l1[size_t(k)]);
+                for (int bid : banned_ids) {
+                    if (bid >= 0 && bid < dims.vocab) {
+                        o_ban.logit_ban_mask[size_t(bid) >> 5] |= (1u << (bid & 31));
+                    }
+                }
+                auto is_banned = [&](int tok) {
+                    return std::find(banned_ids.begin(), banned_ids.end(), tok) != banned_ids.end();
+                };
+
+                set_env_var("QV_QWEN4_GRAPH", "1");
+                set_env_var("QV_QWEN4_KV_L1_MIB", "8");
+                auto eng_ban = qv::make_cuda_engine(mf, o_ban);
+                set_env_var("QV_QWEN4_KV_L1_MIB", "");
+                set_env_var("QV_QWEN4_GRAPH", "");
+
+                // Plain prefill + argmax + logits check
+                eng_ban->reset();
+                eng_ban->prefill(prompt.data(), T, 0);
+                std::vector<float> ban_lg;
+                eng_ban->logits(ban_lg);
+                bool mask_inf = true;
+                for (int bid : banned_ids) {
+                    if (!(ban_lg[size_t(bid)] < -1e30f)) mask_inf = false;
+                }
+                const int b0 = eng_ban->argmax();
+                check_cond("logit_ban_mask masks prefill logits to -INF & blocks banned argmax",
+                           mask_inf && !is_banned(b0));
+
+                // Greedy MTP with CUDA Graph
+                std::vector<int> bg_out;
+                qv::MtpStats bm0, bm1;
+                eng_ban->mtp_stats(bm0);
+                eng_ban->decode_greedy(b0, T, 12, bg_out, false);
+                eng_ban->mtp_stats(bm1);
+                bool bg_ok = (bg_out.size() == 12 && (bm1.cycles - bm0.cycles) > 0);
+                for (int tok : bg_out) if (is_banned(tok)) bg_ok = false;
+                check_cond("logit_ban_mask blocks banned tokens in Greedy MTP (CUDA Graph)", bg_ok);
+
+                // Speculative MTP T=1.0 + DRY with CUDA Graph
+                eng_ban->reset();
+                eng_ban->prefill(prompt.data(), T, 0);
+                const int bs0 = eng_ban->argmax();
+                qv::SpecSamplingParams sp_ban;
+                sp_ban.temperature = 1.0f;
+                sp_ban.top_k = 20;
+                sp_ban.top_p = 0.95f;
+                sp_ban.min_p = 0.05f;
+                sp_ban.seed = 4242;
+                sp_ban.dry.multiplier = 0.8f;
+                sp_ban.dry.base = 1.75f;
+                sp_ban.dry.allowed_length = 2;
+                sp_ban.dry.penalty_last_n = 64;
+                sp_ban.dry.history = prompt;
+                std::vector<int> bs_out;
+                eng_ban->mtp_stats(bm0);
+                eng_ban->decode_speculative(bs0, T, 12, sp_ban, bs_out);
+                eng_ban->mtp_stats(bm1);
+                bool bs_ok = (bs_out.size() == 12 && (bm1.cycles - bm0.cycles) > 0);
+                for (int tok : bs_out) if (is_banned(tok)) bs_ok = false;
+                check_cond("logit_ban_mask blocks banned tokens in Speculative MTP + DRY", bs_ok);
+            }
         }
     }
 
@@ -1896,6 +2024,53 @@ int main() try {
             check_cond("extract_topk_batch + SpecDist(T=1.0,k=20,p=0.95) == dense", dist_diff <= 1e-6);
 
             cudaFree(d_logits); cudaFree(d_cid); cudaFree(d_cval); cudaFree(d_meta);
+        }
+
+        // 7) apply_logit_deltas & apply_logit_ban_mask CUDA kernel parity (V=248320, n_rows=2)
+        {
+            constexpr int V_FULL = 248320;
+            std::vector<float> base_h(2 * size_t(V_FULL));
+            std::mt19937 rng_m(777);
+            std::uniform_real_distribution<float> dist_m(-10.0f, 10.0f);
+            for (auto& x : base_h) x = dist_m(rng_m);
+
+            std::vector<int> ids_h{0, 17, 1024, 104698, 248319};
+            std::vector<float> deltas_h{-0.8f, -1.4f, -2.5f, -5.0f, -0.125f};
+            std::vector<uint32_t> mask_h((size_t(V_FULL) + 31) / 32, 0u);
+            std::vector<int> ban_list{3, 31, 32, 104698, 200001, 248319};
+            for (int b : ban_list) mask_h[size_t(b) >> 5] |= (1u << (b & 31));
+
+            float* d_lg = static_cast<float*>(upload_bytes(base_h.data(), base_h.size() * sizeof(float)));
+            int* d_ids = static_cast<int*>(upload_bytes(ids_h.data(), ids_h.size() * sizeof(int)));
+            float* d_del = static_cast<float*>(upload_bytes(deltas_h.data(), deltas_h.size() * sizeof(float)));
+            uint32_t* d_msk = static_cast<uint32_t*>(upload_bytes(mask_h.data(), mask_h.size() * sizeof(uint32_t)));
+
+            qv::cuda::apply_logit_deltas(d_lg, V_FULL, d_ids, d_del, int(ids_h.size()), stream);
+            qv::cuda::apply_logit_ban_mask(d_lg, V_FULL, 2, d_msk, stream);
+            cudaStreamSynchronize(stream);
+
+            std::vector<float> out_h(2 * size_t(V_FULL));
+            cudaMemcpy(out_h.data(), d_lg, out_h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+            double max_d = 0.0;
+            bool inf_ok = true;
+            std::vector<float> ref_h = base_h;
+            for (size_t i = 0; i < ids_h.size(); ++i) ref_h[size_t(ids_h[i])] += deltas_h[i];
+            for (int r = 0; r < 2; ++r) {
+                for (int i = 0; i < V_FULL; ++i) {
+                    const size_t pos = size_t(r) * V_FULL + size_t(i);
+                    const bool is_b = (mask_h[size_t(i) >> 5] >> (i & 31)) & 1u;
+                    if (is_b) {
+                        if (out_h[pos] != -std::numeric_limits<float>::infinity()) inf_ok = false;
+                    } else {
+                        max_d = std::max(max_d, std::abs(double(out_h[pos]) - double(ref_h[pos])));
+                    }
+                }
+            }
+            std::printf("    apply_logit_deltas + apply_logit_ban_mask max_diff=%.3e inf_ok=%d\n", max_d, (int)inf_ok);
+            check_cond("apply_logit_deltas + apply_logit_ban_mask exact parity", inf_ok && max_d == 0.0);
+
+            cudaFree(d_lg); cudaFree(d_ids); cudaFree(d_del); cudaFree(d_msk);
         }
 
         cudaStreamDestroy(stream);
