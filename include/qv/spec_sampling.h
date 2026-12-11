@@ -39,6 +39,7 @@ inline void compute_dry_penalties(const int* hist, size_t n,
     const size_t win = penalty_last_n < 0 ? n : std::min<size_t>(n, (size_t)penalty_last_n);
     const size_t beg = n - win;
     auto is_br = [&](int t) {
+        if (breaker_ids.size() > 16) return std::binary_search(breaker_ids.begin(), breaker_ids.end(), t);
         return std::find(breaker_ids.begin(), breaker_ids.end(), t) != breaker_ids.end();
     };
     if (is_br(hist[n - 1])) return;

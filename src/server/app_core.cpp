@@ -17,6 +17,7 @@
 #include <cuda_runtime.h>
 #endif
 
+#include "qv/asian_ban.h"
 #include "server/app.h"
 #include "server/mock_engine.h"
 
@@ -43,62 +44,6 @@ std::string mime_of(const std::string& p) {
     if (ends(".ico")) return "image/x-icon";
     if (ends(".txt")) return "text/plain; charset=utf-8";
     return "application/octet-stream";
-}
-
-bool is_asian_script_codepoint(uint32_t cp) {
-    return (cp >= 0x1100u && cp <= 0x11FFu) ||   // Hangul Jamo
-           (cp >= 0x3000u && cp <= 0x303Fu) ||   // CJK Symbols and Punctuation
-           (cp >= 0x3040u && cp <= 0x30FFu) ||   // Hiragana & Katakana
-           (cp >= 0x3100u && cp <= 0x31BFu) ||   // Bopomofo, Hangul Compat Jamo, Kanbun, Bopomofo Ext
-           (cp >= 0x31F0u && cp <= 0x33FFu) ||   // Katakana Phonetic Ext, Enclosed CJK, CJK Compat
-           (cp >= 0x3400u && cp <= 0x4DBFu) ||   // CJK Unified Ideographs Ext A
-           (cp >= 0x4E00u && cp <= 0x9FFFu) ||   // CJK Unified Ideographs
-           (cp >= 0xA960u && cp <= 0xA97Fu) ||   // Hangul Jamo Ext A
-           (cp >= 0xAC00u && cp <= 0xD7FFu) ||   // Hangul Syllables & Jamo Ext B
-           (cp >= 0xF900u && cp <= 0xFAFFu) ||   // CJK Compat Ideographs
-           (cp >= 0xFE30u && cp <= 0xFE4Fu) ||   // CJK Compat Forms
-           (cp >= 0xFF00u && cp <= 0xFFEFu) ||   // Halfwidth and Fullwidth Forms
-           (cp >= 0x20000u && cp <= 0x2FA1Fu);   // CJK Extensions B..G & Compat Supplement
-}
-
-bool token_has_asian_script_utf8(std::string_view s) {
-    bool has_asian = false;
-    for (size_t i = 0; i < s.size();) {
-        const unsigned char c0 = (unsigned char)s[i];
-        uint32_t cp = 0;
-        size_t n = 0;
-        if (c0 < 0x80u) {
-            cp = c0;
-            n = 1;
-        } else if ((c0 >> 5) == 0x6u && i + 1 < s.size()) {
-            const unsigned char c1 = (unsigned char)s[i + 1];
-            if ((c1 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(c1 & 0x3Fu);
-            if (cp < 0x80u) return false;
-            n = 2;
-        } else if ((c0 >> 4) == 0xEu && i + 2 < s.size()) {
-            const unsigned char c1 = (unsigned char)s[i + 1];
-            const unsigned char c2 = (unsigned char)s[i + 2];
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(c0 & 0x0Fu) << 12) | ((uint32_t)(c1 & 0x3Fu) << 6) | (uint32_t)(c2 & 0x3Fu);
-            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
-            n = 3;
-        } else if ((c0 >> 3) == 0x1Eu && i + 3 < s.size()) {
-            const unsigned char c1 = (unsigned char)s[i + 1];
-            const unsigned char c2 = (unsigned char)s[i + 2];
-            const unsigned char c3 = (unsigned char)s[i + 3];
-            if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
-            cp = ((uint32_t)(c0 & 0x07u) << 18) | ((uint32_t)(c1 & 0x3Fu) << 12) |
-                 ((uint32_t)(c2 & 0x3Fu) << 6) | (uint32_t)(c3 & 0x3Fu);
-            if (cp < 0x10000u || cp > 0x10FFFFu) return false;
-            n = 4;
-        } else {
-            return false;  // reject partial / invalid UTF-8 byte fragments
-        }
-        if (is_asian_script_codepoint(cp)) has_asian = true;
-        i += n;
-    }
-    return has_asian;
 }
 }  // namespace
 
@@ -828,6 +773,7 @@ void App::unload_model() {
         std::lock_guard<std::mutex> lk(gm_);
         vocab_.reset();
         matchers_.clear();
+        dry_breaker_cache_.clear();
     }
     for (auto& c : slot_cached_) c.clear();
     for (auto& b : slot_cacheable_) b = 0;
@@ -1020,7 +966,7 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
                         int banned = 0;
                         for (int id = 0; id < limit; ++id) {
                             if (tok.is_added(id)) continue;
-                            if (token_has_asian_script_utf8(tok.token_bytes(id))) {
+                            if (qv::token_has_asian_script_utf8(tok.token_bytes(id))) {
                                 eo.logit_ban_mask[size_t(id) >> 5] |= (1u << (id & 31));
                                 ++banned;
                             }
@@ -1116,6 +1062,12 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
             vsrc.local_root = o.image_root.empty() ? "" : std::filesystem::absolute(o.image_root, ec).string();
         }
         active_preset_id = forced_id;
+        if (!o.log_disable && o.reasoning != 0 && o.reasoning_budget > 0 && o.n_predict > 0 && o.reasoning_budget >= o.n_predict) {
+            std::fprintf(stderr,
+                         "[qv_server] warning: config reasoning-budget (%d) >= default-max-tokens (%d); "
+                         "generation will stop at max_tokens and may truncate before content\n",
+                         o.reasoning_budget, o.n_predict);
+        }
     } catch (...) {
         unload_model();
         throw;

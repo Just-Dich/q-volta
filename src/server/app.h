@@ -301,9 +301,11 @@ class App {
     std::string template_prefix_json(const Value&);
     void finalize_constraints(Task& t);  // json_schema / response_format -> GBNF (validated)
     std::shared_ptr<grammar::Matcher> get_matcher(const std::string& gbnf);
+    std::vector<int> resolve_dry_breakers(const std::vector<std::string>& breakers);
     std::mutex gm_;
     std::shared_ptr<const grammar::VocabIndex> vocab_;
     std::map<std::string, std::shared_ptr<grammar::Matcher>> matchers_;
+    std::map<std::vector<std::string>, std::vector<int>> dry_breaker_cache_;
 
     // ---- generation
     long lease_acquire(const std::function<bool()>& alive);  // exclusive FIFO lease (waits for all slots to go idle); -1 if the client left while waiting

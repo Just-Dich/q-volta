@@ -39,9 +39,12 @@ void Sampler::apply_penalties(std::vector<float>& lg) const {
 // Simplified matching (direct suffix comparison, match length capped at 64; sequence breakers act on single tokens).
 void Sampler::apply_dry(std::vector<float>& lg) const {
     if (p_.dry_multiplier <= 0 || p_.dry_base < 1.0f || hist_.size() < 2) return;
-    std::vector<int> br;
-    br.reserve(p_.dry_breaker_tokens.size());
-    for (auto& s : p_.dry_breaker_tokens) if (!s.empty()) br.push_back(s[0]);
+    std::vector<int> br_fallback;
+    const std::vector<int>& br = !p_.dry_breaker_ids.empty() ? p_.dry_breaker_ids : [&]() -> const std::vector<int>& {
+        br_fallback.reserve(p_.dry_breaker_tokens.size());
+        for (auto& s : p_.dry_breaker_tokens) if (!s.empty()) br_fallback.push_back(s[0]);
+        return br_fallback;
+    }();
     std::vector<std::pair<int, float>> deltas;
     qv::compute_dry_penalties(hist_.data(), hist_.size(),
                               p_.dry_multiplier, p_.dry_base, p_.dry_allowed_length, p_.dry_penalty_last_n,

@@ -59,6 +59,7 @@ struct SamplingParams {
     int dry_penalty_last_n = 64;    // 0 = disabled, -1 = whole context
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
     std::vector<std::vector<int>> dry_breaker_tokens;  // tokenised sequence breakers (first token is what matters)
+    std::vector<int> dry_breaker_ids;                  // sorted, deduplicated expanded breaker token ids
     int mirostat = 0;               // 0 off, 1 v1, 2 v2
     float mirostat_tau = 5.0f;
     float mirostat_eta = 0.1f;

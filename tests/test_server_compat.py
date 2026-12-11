@@ -1696,6 +1696,70 @@ def test_reasoning_budget_and_length_inside_reasoning():
     assert results[0] == results[1]
 
 
+def test_response_format_with_thinking_open():
+    """response_format json_object / json_schema with thinking open preserves reasoning_content and puts valid JSON in content."""
+    s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma ", "--reasoning-budget", "3"), name="rf_think")
+    try:
+        sch = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"], "additionalProperties": False}
+        for kind, rf in (
+            ("obj", {"type": "json_object"}),
+            ("sch", {"type": "json_schema", "json_schema": {"name": "res", "schema": sch}}),
+        ):
+            r = s.req("POST", "/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "Return ok"}],
+                "max_tokens": 300,
+                "temperature": 0,
+                "response_format": rf,
+            })[2]["choices"][0]
+            assert r["finish_reason"] in ("stop", "length")
+            assert (r["message"].get("reasoning_content") or "").strip() != ""
+            parsed = json.loads(r["message"]["content"])
+            assert isinstance(parsed, dict)
+            if kind == "sch":
+                assert set(parsed.keys()) == {"ok"} and isinstance(parsed["ok"], bool)
+
+            st, _, ev, _ = s.sse("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "Return ok"}],
+                "max_tokens": 300,
+                "temperature": 0,
+                "response_format": rf,
+                "stream": True,
+            })
+            assert st == 200
+            rc_txt = "".join(e["choices"][0]["delta"].get("reasoning_content") or "" for e in ev[:-1] if e["choices"])
+            c_txt = "".join(e["choices"][0]["delta"].get("content") or "" for e in ev[:-1] if e["choices"])
+            assert rc_txt.strip() != ""
+            parsed_sse = json.loads(c_txt)
+            assert isinstance(parsed_sse, dict)
+            if kind == "sch":
+                assert set(parsed_sse.keys()) == {"ok"} and isinstance(parsed_sse["ok"], bool)
+    finally:
+        s.stop()
+
+
+def test_reasoning_budget_max_tokens_warning():
+    """When reasoning-budget >= max_tokens, warnings are emitted and generation still stops strictly at max_tokens."""
+    s = Srv(qv_cmd("--mock-loop", "--mock-text", "alpha beta gamma delta",
+                   "--reasoning-budget", "10", "--default-max-tokens", "8"), name="rbud_warn")
+    try:
+        st, _, body = s.req("POST", "/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "a"}],
+            "temperature": 0,
+            "max_tokens": 8,
+        })
+        assert st == 200
+        assert body["usage"]["completion_tokens"] <= 8
+        assert body["choices"][0]["finish_reason"] == "length"
+        assert body["choices"][0]["message"]["content"] == ""
+    finally:
+        s.stop()
+    with open(s.log.name, "r", encoding="utf-8", errors="replace") as f:
+        log = f.read()
+    assert "config reasoning-budget (10) >= default-max-tokens (8)" in log
+    assert "request max_tokens (8) <= reasoning-budget (10)" in log
+    assert "hit max_tokens (8) inside thinking block" in log
+
+
 def test_inkling_reminds_after_repeated_tool_result():
     inkling = os.environ.get("QV_INKLING_TOKENIZER_DIR", os.path.join(os.path.dirname(os.path.dirname(TOKJSON)), "Inkling-2-Mini"))
     tokenizer = os.path.join(inkling, "tokenizer.json")

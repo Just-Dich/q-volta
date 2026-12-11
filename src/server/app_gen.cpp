@@ -503,7 +503,10 @@ void App::parse_sampling(const Value& bv, Task& t) {
         s.dry_sequence_breakers.clear();
         for (auto& x : v->items()) if (x.is_string()) s.dry_sequence_breakers.push_back(x.as_string());
     }
-    if (tok.vocab_size() > 0) for (auto& br : s.dry_sequence_breakers) { auto ids = tok.encode(br, false); if (!ids.empty()) s.dry_breaker_tokens.push_back(ids); }
+    if (tok.vocab_size() > 0) {
+        for (auto& br : s.dry_sequence_breakers) { auto ids = tok.encode(br, false); if (!ids.empty()) s.dry_breaker_tokens.push_back(ids); }
+        if (s.dry_multiplier > 0.0f) s.dry_breaker_ids = resolve_dry_breakers(s.dry_sequence_breakers);
+    }
     s.mirostat = b.integer("mirostat", o.mirostat);
     s.mirostat_tau = (float)b.num("mirostat_tau", o.mirostat_tau);
     s.mirostat_eta = (float)b.num("mirostat_eta", o.mirostat_eta);
@@ -798,12 +801,45 @@ Task App::parse_task(const Value& body, Kind kind) {
 
 void App::finalize_constraints(Task& t) {
     try {
-        if (t.grammar.empty() && t.json_object) t.grammar = grammar::json_object_grammar();
-        else if (t.grammar.empty() && !t.json_schema.is_null()) t.grammar = grammar::json_schema_to_grammar(t.json_schema);
+        grammar::SchemaOptions so;
+        so.thinking_forced_open = t.thinking_open && t.tool_fmt != ToolFormat::Inkling && !t.think_end.empty();
+        so.think_end = t.think_end;
+        if (t.grammar.empty() && t.json_object) t.grammar = grammar::json_object_grammar(so);
+        else if (t.grammar.empty() && !t.json_schema.is_null()) t.grammar = grammar::json_schema_to_grammar(t.json_schema, so);
         if (!t.grammar.empty()) (void)grammar::Grammar::parse(t.grammar);  // validate now: bad grammars are a 400, not a mid-stream failure
     } catch (const std::exception& e) {
         throw_error(400, std::string("Failed to parse grammar: ") + e.what());
     }
+}
+
+std::vector<int> App::resolve_dry_breakers(const std::vector<std::string>& breakers) {
+    {
+        std::lock_guard<std::mutex> lk(gm_);
+        auto it = dry_breaker_cache_.find(breakers);
+        if (it != dry_breaker_cache_.end()) return it->second;
+    }
+    std::vector<int> ids;
+    const int n_vocab = tok.vocab_size();
+    for (int id = 0; id < n_vocab; ++id) {
+        const std::string piece = tok.token_bytes(id);
+        for (const auto& br : breakers) {
+            if (!br.empty() && piece.find(br) != std::string::npos) {
+                ids.push_back(id);
+                break;
+            }
+        }
+    }
+    for (const auto& br : breakers) {
+        if (br.empty()) continue;
+        auto enc = tok.encode(br, false);
+        if (!enc.empty()) ids.push_back(enc[0]);
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    std::lock_guard<std::mutex> lk(gm_);
+    if (dry_breaker_cache_.size() >= 16) dry_breaker_cache_.clear();
+    dry_breaker_cache_[breakers] = ids;
+    return ids;
 }
 
 std::shared_ptr<grammar::Matcher> App::get_matcher(const std::string& gbnf) {
@@ -1260,6 +1296,12 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             Chunk ck;
             bool hit_stop_word = false;
             const int budget = t.n_predict;  // <0: unlimited
+            if (!o.log_disable && t.thinking_open && t.reasoning_budget > 0 && budget > 0 && t.reasoning_budget >= budget) {
+                std::fprintf(stderr,
+                             "[qv_server] warning: slot %d request max_tokens (%d) <= reasoning-budget (%d); "
+                             "generation will stop at max_tokens and may truncate inside thinking\n",
+                             sid, budget, t.reasoning_budget);
+            }
             auto td0 = now();
             auto stamp = [&](Chunk& k) { k.n_cache = r.n_cache; k.n_prompt_eval = r.n_prompt_eval; k.prompt_ms = r.prompt_ms; k.predicted_ms = ms(td0, now()); };
             // engine part of picking the next token (caller holds the engine turn): argmax id, or -1 with the logits copied to `lg`
@@ -1351,7 +1393,17 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                     if (!on_chunk(ck)) { r.aborted = true; break; }
                     ck = Chunk();
                 }
-                if (budget >= 0 && n >= budget) { r.stop_type = "limit"; r.tokens_cached = (int)cached_.size(); break; }
+                if (budget >= 0 && n >= budget) {
+                    if (!o.log_disable && in_reasoning()) {
+                        std::fprintf(stderr,
+                                     "[qv_server] warning: slot %d hit max_tokens (%d) inside thinking block; "
+                                     "generation truncated before content\n",
+                                     sid, budget);
+                    }
+                    r.stop_type = "limit";
+                    r.tokens_cached = (int)cached_.size();
+                    break;
+                }
                 if ((int)cached_.size() + 1 >= n_ctx) { r.stop_type = "limit"; r.truncated = true; break; }
                 if (!alive()) { r.aborted = true; break; }
                 if (trigger_fired) {
@@ -1500,9 +1552,13 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                                 ssp.dry.base = t.sp.dry_base;
                                 ssp.dry.allowed_length = t.sp.dry_allowed_length;
                                 ssp.dry.penalty_last_n = t.sp.dry_penalty_last_n;
-                                ssp.dry.breaker_ids.reserve(t.sp.dry_breaker_tokens.size());
-                                for (const auto& br : t.sp.dry_breaker_tokens) {
-                                    if (!br.empty()) ssp.dry.breaker_ids.push_back(br[0]);
+                                if (!t.sp.dry_breaker_ids.empty()) {
+                                    ssp.dry.breaker_ids = t.sp.dry_breaker_ids;
+                                } else {
+                                    ssp.dry.breaker_ids.reserve(t.sp.dry_breaker_tokens.size());
+                                    for (const auto& br : t.sp.dry_breaker_tokens) {
+                                        if (!br.empty()) ssp.dry.breaker_ids.push_back(br[0]);
+                                    }
                                 }
                                 const size_t keep = t.sp.dry_penalty_last_n < 0 ? cached_.size()
                                     : std::min(cached_.size(), (size_t)t.sp.dry_penalty_last_n);
