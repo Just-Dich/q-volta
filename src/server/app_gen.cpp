@@ -761,7 +761,7 @@ Task App::parse_task(const Value& body, Kind kind) {
         t.think_start = co.think_start;
         t.think_end = co.think_end;
         const int te_id = (co.tool_format != ToolFormat::Inkling && !co.think_end.empty()) ? tok.token_id(co.think_end) : -1;
-        t.think_end_by_token = (te_id >= 0 && tok.is_added(te_id));
+        t.think_end_by_token = (model_arch != "mock" && te_id >= 0 && tok.is_added(te_id));
         t.reasoning_budget = o.reasoning_budget;
         t.reasoning_budget_msg = o.reasoning_budget_message;
         t.stops.insert(t.stops.end(), co.additional_stops.begin(), co.additional_stops.end());
