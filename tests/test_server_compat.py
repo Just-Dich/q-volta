@@ -1760,6 +1760,56 @@ def test_reasoning_budget_max_tokens_warning():
     assert "hit max_tokens (8) inside thinking block" in log
 
 
+def test_qwen4_no_asian_tokens_option_and_preset_parsing(tmp_path):
+    """Ensure --qwen4-no-asian-tokens CLI flags and preset parsing work cleanly."""
+    help_res = subprocess.run([QV_SERVER, "--help"], capture_output=True, text=True, timeout=30)
+    assert help_res.returncode == 0
+    assert "--qwen4-no-asian-tokens" in help_res.stdout
+
+    for flag in ("--qwen4-no-asian-tokens", "--no-qwen4-no-asian-tokens"):
+        s = Srv(qv_cmd(flag), name="q4noasian")
+        try:
+            assert s.req("GET", "/health")[0] == 200
+        finally:
+            s.stop()
+
+    ini = tmp_path / "qwen4_presets.ini"
+    ini.write_text(
+        "[*]\n"
+        "backend = mock\n"
+        f"tokenizer = {TOKJSON}\n"
+        "parallel = 1\n"
+        "[mock-q4]\n"
+        "model = dummy-q4.qv\n"
+        "qwen4-no-asian-tokens = true\n"
+        "mtp-grammar = false\n"
+        "dry-multiplier = 0\n"
+        "dry-allowed-length = 4\n"
+        "dry-penalty-last-n = 256\n"
+    )
+    s = Srv([QV_SERVER, "--port", "@PORT@", "--models-preset", str(ini)], name="q4preset")
+    try:
+        st, _, reply = s.req("POST", "/v1/chat/completions", {
+            "model": "mock-q4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        })
+        assert st == 200 and reply["model"] == "mock-q4"
+        st, _, props = s.req("GET", "/props?model=mock-q4&autoload=false")
+        assert st == 200
+        params = props["default_generation_settings"]["params"]
+        assert abs(params["dry_multiplier"] - 0.0) < 1e-6
+        assert params["dry_allowed_length"] == 4
+        assert params["dry_penalty_last_n"] == 256
+    finally:
+        s.stop()
+    with open(s.log.name, "r", encoding="utf-8", errors="replace") as f:
+        log = f.read()
+    assert "option 'qwen4-no-asian-tokens' is not supported" not in log
+    assert "not supported by qv_server" not in log
+
+
 def test_inkling_reminds_after_repeated_tool_result():
     inkling = os.environ.get("QV_INKLING_TOKENIZER_DIR", os.path.join(os.path.dirname(os.path.dirname(TOKJSON)), "Inkling-2-Mini"))
     tokenizer = os.path.join(inkling, "tokenizer.json")

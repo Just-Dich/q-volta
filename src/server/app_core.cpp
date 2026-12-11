@@ -1019,6 +1019,39 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
         // Inkling is sampled at temperature 1.0 (its recommended setting; colder sampling loops more, docs/LOOPS.md). This replaces the
         // llama.cpp default of 0.8 unless --temp / a preset sets it or the model ships a generation_config temperature.
         if (arch == "inkling2_loop" && !o.given.count("temp") && embedded_applied.find("temp=") == std::string::npos) o.temp = 1.0f;
+        if (arch == "qwen4_moe") {
+            std::string applied;
+            auto add_def = [&](const char* k, const char* v) {
+                applied += std::string(applied.empty() ? "" : ", ") + k + "=" + v;
+            };
+            if (!o.given.count("temp") && embedded_applied.find("temp=") == std::string::npos) {
+                o.temp = 1.0f;
+                add_def("temp", "1.0");
+            }
+            if (o.mtp && !o.given.count("mtp-grammar") && !o.given.count("no-mtp-grammar")) {
+                o.mtp_grammar = true;
+                add_def("mtp-grammar", "true");
+            }
+            if (!o.given.count("dry-multiplier")) {
+                o.dry_multiplier = 0.8f;
+                add_def("dry-multiplier", "0.8");
+            }
+            if (!o.given.count("dry-base")) {
+                o.dry_base = 1.75f;
+                add_def("dry-base", "1.75");
+            }
+            if (!o.given.count("dry-allowed-length")) {
+                o.dry_allowed_length = 4;
+                add_def("dry-allowed-length", "4");
+            }
+            if (!o.given.count("dry-penalty-last-n")) {
+                o.dry_penalty_last_n = 256;
+                add_def("dry-penalty-last-n", "256");
+            }
+            if (!applied.empty() && !o.log_disable) {
+                std::fprintf(stderr, "[qv_server] applied Qwen4 defaults: %s\n", applied.c_str());
+            }
+        }
         // ---- vision sidecar (Inkling image input)
         std::unique_ptr<vision::Encoder> new_venc;
         std::string vf = o.vision_file;
