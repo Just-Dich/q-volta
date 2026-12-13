@@ -79,6 +79,9 @@ struct Task {
     std::string think_start = "<think>", think_end = "</think>";
     int reasoning_budget = -1;  // --reasoning-budget N (N > 0): after N reasoning tokens the thinking block is closed by the server
     std::string reasoning_budget_msg;
+    int reasoning_loop_window = 0;       // --reasoning-loop-window N (N >= 8): 4-gram loop guard window inside thinking
+    float reasoning_loop_unique = 0.40f; // --reasoning-loop-unique F: trigger when unique 4-gram ratio < F
+    int reasoning_loop_repeats = 10;     // --reasoning-loop-repeats N: trigger when any non-trivial 4-gram occurs >= N times
     bool inkling_msgs = false;  // Inkling message stream (<|content_thinking|> ... <|end_message|>)
     std::string model_echo;
     bool logprobs_oai = false;

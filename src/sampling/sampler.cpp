@@ -52,7 +52,8 @@ void Sampler::apply_dry(std::vector<float>& lg) const {
     std::vector<std::pair<int, float>> deltas;
     qv::compute_dry_penalties(hist_.data() + prompt_len_, hist_.size() - prompt_len_,
                               eff_mult, eff_base, p_.dry_allowed_length, p_.dry_penalty_last_n,
-                              br, deltas);
+                              br, deltas,
+                              p_.dry_repeat_length, p_.dry_repeat_count, p_.dry_repeat_base);
     for (const auto& [t, d] : deltas) {
         if (t >= 0 && t < (int)lg.size()) lg[t] += d;
     }

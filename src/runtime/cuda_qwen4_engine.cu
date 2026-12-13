@@ -582,7 +582,8 @@ public:
                     compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
                                           sp.dry.multiplier, sp.dry.base,
                                           sp.dry.allowed_length, sp.dry.penalty_last_n,
-                                          sp.dry.breaker_ids, dry_d0_);
+                                          sp.dry.breaker_ids, dry_d0_,
+                                          sp.dry.repeat_length, sp.dry.repeat_count, sp.dry.repeat_base);
                 }
                 forward(tok, start_pos + i, true, false);
                 logits(h_sfull_);
@@ -627,7 +628,8 @@ public:
                 compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
                                       sp.dry.multiplier, sp.dry.base,
                                       sp.dry.allowed_length, sp.dry.penalty_last_n,
-                                      sp.dry.breaker_ids, dry_d0_);
+                                      sp.dry.breaker_ids, dry_d0_,
+                                      sp.dry.repeat_length, sp.dry.repeat_count, sp.dry.repeat_base);
             }
             const int rem = n - produced;
             if (p == 0 || p + 2 > opt_.max_ctx || rem < 2) {
@@ -674,7 +676,8 @@ public:
                 compute_dry_penalties(dry_hist_.data(), dry_hist_.size(),
                                       sp.dry.multiplier, sp.dry.base,
                                       sp.dry.allowed_length, sp.dry.penalty_last_n,
-                                      sp.dry.breaker_ids, dry_d1_);
+                                      sp.dry.breaker_ids, dry_d1_,
+                                      sp.dry.repeat_length, sp.dry.repeat_count, sp.dry.repeat_base);
                 dry_hist_.pop_back();
                 if (!dry_d1_.empty()) apply_dry_gpu(v_logits_ + V, dry_d1_, 1, stream);
             }

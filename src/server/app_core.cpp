@@ -1052,6 +1052,34 @@ void App::load_model(const Options& mo_in, const std::string& forced_id) {
                 o.dry_penalty_last_n = 256;
                 add_def("dry-penalty-last-n", "256");
             }
+            if (!o.given.count("dry-repeat-length")) {
+                o.dry_repeat_length = 6;
+                add_def("dry-repeat-length", "6");
+            }
+            if (o.dry_repeat_length > 0) {
+                if (!o.given.count("dry-repeat-count")) {
+                    o.dry_repeat_count = 3;
+                    add_def("dry-repeat-count", "3");
+                }
+                if (!o.given.count("dry-repeat-base")) {
+                    o.dry_repeat_base = 2.0f;
+                    add_def("dry-repeat-base", "2.0");
+                }
+            }
+            if (!o.given.count("reasoning-loop-window")) {
+                o.reasoning_loop_window = 256;
+                add_def("reasoning-loop-window", "256");
+            }
+            if (o.reasoning_loop_window > 0) {
+                if (!o.given.count("reasoning-loop-unique")) {
+                    o.reasoning_loop_unique = 0.40f;
+                    add_def("reasoning-loop-unique", "0.40");
+                }
+                if (!o.given.count("reasoning-loop-repeats")) {
+                    o.reasoning_loop_repeats = 10;
+                    add_def("reasoning-loop-repeats", "10");
+                }
+            }
             if (!o.dry_breakers_user) {
                 o.dry_sequence_breakers.clear();
                 add_def("dry-sequence-breakers", "none");
