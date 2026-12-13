@@ -1651,18 +1651,33 @@ private:
     QMat quant(const ModelFile& model, const std::string& name, int n, int k, int experts = 0) {
         const auto& t = model.at(name);
         const auto shape = experts ? std::vector<int64_t>{experts, n, k} : std::vector<int64_t>{n, k};
-        if (t.kind != Kind::Quant || t.shape != shape || t.meta8 ||
+        if (t.kind != Kind::Quant || t.shape != shape ||
             (t.group != 64 && t.group != 128) || k % t.group ||
             (t.bits != 2 && t.bits != 3 && t.bits != 4 && t.bits != 5 && t.bits != 6 && t.bits != 8)) {
             throw std::runtime_error("unexpected Qwen4 quant tensor: " + name);
         }
         const size_t rows = size_t(n) * std::max(1, experts);
-        if (t.nbytes_q != rows * (k / 32) * t.bits * sizeof(uint32_t) ||
-            t.nbytes_sm != rows * (k / t.group) * sizeof(__half2)) {
+        const size_t sm_bytes = rows * (k / t.group) * (t.meta8 ? sizeof(uint16_t) : sizeof(__half2));
+        if (t.nbytes_q != rows * (k / 32) * t.bits * sizeof(uint32_t) || t.nbytes_sm != sm_bytes ||
+            (t.meta8 && t.nbytes_rs != rows * sizeof(__half))) {
             throw std::runtime_error("invalid Qwen4 quant tensor size: " + name);
         }
-        return {reinterpret_cast<uint32_t*>(file_.at(t.off_q)), reinterpret_cast<__half2*>(file_.at(t.off_sm)),
-                n, k, t.bits, t.group == 128 ? 7 : 6};
+        QMat m{};
+        m.q = reinterpret_cast<const uint32_t*>(file_.at(t.off_q));
+        if (t.meta8) {
+            m.sm = nullptr;
+            m.sm8 = reinterpret_cast<const uint16_t*>(file_.at(t.off_sm));
+            m.rs = reinterpret_cast<const __half*>(file_.at(t.off_rs));
+            m.zlo = -0.25f * float((1 << t.bits) - 1);
+            m.zstep = float(1.5 * double((1 << t.bits) - 1) / 255.0);
+        } else {
+            m.sm = reinterpret_cast<const __half2*>(file_.at(t.off_sm));
+        }
+        m.N = n;
+        m.K = k;
+        m.bits = t.bits;
+        m.gshift = (t.group == 128 ? 7 : 6);
+        return m;
     }
 
     float* dense(const ModelFile& model, const std::string& name, size_t count) {
@@ -1713,9 +1728,11 @@ private:
                      quant(model, m + "shared_expert.up_proj.weight", q.shared_width, h),
                      quant(model, m + "shared_expert.down_proj.weight", h, q.shared_width),
                      reinterpret_cast<const uint32_t*>(file_.host_at(t_gu.off_q)),
-                     reinterpret_cast<const __half2*>(file_.host_at(t_gu.off_sm)),
+                     file_.host_at(t_gu.off_sm),
+                     t_gu.meta8 ? reinterpret_cast<const __half*>(file_.host_at(t_gu.off_rs)) : nullptr,
                      reinterpret_cast<const uint32_t*>(file_.host_at(t_dn.off_q)),
-                     reinterpret_cast<const __half2*>(file_.host_at(t_dn.off_sm))};
+                     file_.host_at(t_dn.off_sm),
+                     t_dn.meta8 ? reinterpret_cast<const __half*>(file_.host_at(t_dn.off_rs)) : nullptr};
     }
 
     Qwen4SparseWeights bind_sparse(const ModelFile& model, const std::string& base) {
@@ -1962,40 +1979,52 @@ private:
             (void)host_cache_.alloc<float>(2 * DRY_MAX_DELTAS, &h_dry_val_);
         }
 
-        size_t max_gu_q = 0, max_gu_sm = 0, max_dn_q = 0, max_dn_sm = 0;
+        size_t max_gu_q = 0, max_gu_sm = 0, max_gu_rs = 0, max_dn_q = 0, max_dn_sm = 0, max_dn_rs = 0;
         auto consider_moe = [&](const Qwen4MoeWeights& w) {
             if (w.host_gate_up_q) {
                 max_gu_q = std::max(max_gu_q, size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits * sizeof(uint32_t));
             }
             if (w.host_gate_up_sm) {
-                max_gu_sm = std::max(max_gu_sm, size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * sizeof(__half2));
+                const size_t sm_elem = w.expert_gate_up.sm8 ? sizeof(uint16_t) : sizeof(__half2);
+                max_gu_sm = std::max(max_gu_sm, size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * sm_elem);
+            }
+            if (w.host_gate_up_rs) {
+                max_gu_rs = std::max(max_gu_rs, size_t(w.expert_gate_up.N) * sizeof(__half));
             }
             if (w.host_down_q) {
                 max_dn_q = std::max(max_dn_q, size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits * sizeof(uint32_t));
             }
             if (w.host_down_sm) {
-                max_dn_sm = std::max(max_dn_sm, size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * sizeof(__half2));
+                const size_t sm_elem = w.expert_down.sm8 ? sizeof(uint16_t) : sizeof(__half2);
+                max_dn_sm = std::max(max_dn_sm, size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * sm_elem);
+            }
+            if (w.host_down_rs) {
+                max_dn_rs = std::max(max_dn_rs, size_t(w.expert_down.N) * sizeof(__half));
             }
         };
         for (const auto& l : layers_) consider_moe(l.mlp);
         if (opt_.mtp) consider_moe(mtp_layer_.mlp);
-        if (max_gu_q || max_gu_sm || max_dn_q || max_dn_sm) {
+        if (max_gu_q || max_gu_sm || max_gu_rs || max_dn_q || max_dn_sm || max_dn_rs) {
             check(cudaStreamCreateWithFlags(&moe_dma_.copy_stream, cudaStreamNonBlocking));
             for (int s = 0; s < 2; ++s) {
                 check(cudaEventCreateWithFlags(&moe_dma_.copy_done[s], cudaEventDisableTiming));
                 check(cudaEventCreateWithFlags(&moe_dma_.compute_done[s], cudaEventDisableTiming));
-                moe_dma_.gate_up_q[s] = state_.alloc<uint32_t>(max_gu_q / sizeof(uint32_t));
-                moe_dma_.gate_up_sm[s] = state_.alloc<__half2>(max_gu_sm / sizeof(__half2));
-                moe_dma_.down_q[s] = state_.alloc<uint32_t>(max_dn_q / sizeof(uint32_t));
-                moe_dma_.down_sm[s] = state_.alloc<__half2>(max_dn_sm / sizeof(__half2));
+                moe_dma_.gate_up_q[s] = max_gu_q ? state_.alloc<uint32_t>(max_gu_q / sizeof(uint32_t)) : nullptr;
+                moe_dma_.gate_up_sm[s] = max_gu_sm ? state_.alloc<uint8_t>(max_gu_sm) : nullptr;
+                moe_dma_.gate_up_rs[s] = max_gu_rs ? state_.alloc<__half>(max_gu_rs / sizeof(__half)) : nullptr;
+                moe_dma_.down_q[s] = max_dn_q ? state_.alloc<uint32_t>(max_dn_q / sizeof(uint32_t)) : nullptr;
+                moe_dma_.down_sm[s] = max_dn_sm ? state_.alloc<uint8_t>(max_dn_sm) : nullptr;
+                moe_dma_.down_rs[s] = max_dn_rs ? state_.alloc<__half>(max_dn_rs / sizeof(__half)) : nullptr;
             }
             moe_dma_.gate_up_q_bytes = max_gu_q;
             moe_dma_.gate_up_sm_bytes = max_gu_sm;
+            moe_dma_.gate_up_rs_bytes = max_gu_rs;
             moe_dma_.down_q_bytes = max_dn_q;
             moe_dma_.down_sm_bytes = max_dn_sm;
+            moe_dma_.down_rs_bytes = max_dn_rs;
             moe_tmp_.dma = &moe_dma_;
             if (opt_.mtp) v_moe_tmp_.dma = &moe_dma_;
-            const size_t total_dma_bytes = 2 * (max_gu_q + max_gu_sm + max_dn_q + max_dn_sm);
+            const size_t total_dma_bytes = 2 * (max_gu_q + max_gu_sm + max_gu_rs + max_dn_q + max_dn_sm + max_dn_rs);
             std::fprintf(stderr, "Qwen4 MoE DMA staging: %.1f MiB VRAM (2 slots)\n",
                          double(total_dma_bytes) / (1024.0 * 1024.0));
         }
@@ -2574,12 +2603,12 @@ private:
 
     bool can_capture_moe(const Qwen4MoeWeights& w, bool pair) const {
         if (std::getenv("QV_GEMV_CFG") != nullptr) return false;
-        if (w.host_gate_up_q || w.host_gate_up_sm || w.host_down_q || w.host_down_sm) return false;
+        if (w.host_gate_up_q || w.host_gate_up_sm || w.host_gate_up_rs ||
+            w.host_down_q || w.host_down_sm || w.host_down_rs) return false;
         const auto* g = pair ? v_moe_tmp_.gpu : moe_tmp_.gpu;
         if (!g) return false;
         const int experts = cfg_.qwen4.experts, topk = cfg_.qwen4.topk, inter = w.expert_down.K;
         if (experts <= 0 || experts > 512 || topk <= 0 || topk > 32 || (inter & 31) != 0) return false;
-        if (w.expert_gate_up.sm8 || w.expert_down.sm8) return false;
         if ((w.expert_gate_up.gshift != 6 && w.expert_gate_up.gshift != 7) ||
             (w.expert_down.gshift != 6 && w.expert_down.gshift != 7)) return false;
         return true;
@@ -3118,8 +3147,8 @@ private:
             }
             const size_t l_inj = prof_rec(pc);
             if (prof_enabled_) {
-                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
-                                 layer.mlp.host_down_q || layer.mlp.host_down_sm;
+                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm || layer.mlp.host_gate_up_rs ||
+                                 layer.mlp.host_down_q || layer.mlp.host_down_sm || layer.mlp.host_down_rs;
                 prof_layers_[i] = {l_start, l_ple, l_amix, l_attn, l_mmix, l_moe, l_inj,
                                    q_proj_in, q_idx0, q_gather0, q_attn0, q_idx1, q_gather1, q_attn1,
                                    m_route, m_exp, layer.sparse, off};
@@ -3229,8 +3258,8 @@ private:
             qwen4_inject_residual(residual_, branch_, injection_, q.streams, h, stream);
             const size_t l_inj = p_active ? prof_rec(pc) : 0;
             if (p_active) {
-                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm ||
-                                 layer.mlp.host_down_q || layer.mlp.host_down_sm;
+                const bool off = layer.mlp.host_gate_up_q || layer.mlp.host_gate_up_sm || layer.mlp.host_gate_up_rs ||
+                                 layer.mlp.host_down_q || layer.mlp.host_down_sm || layer.mlp.host_down_rs;
                 LayerProfIdx lp{};
                 lp.start = l_start; lp.ple = l_ple; lp.amix = l_amix; lp.attn = l_attn;
                 lp.mmix = l_mmix; lp.moe = l_moe; lp.inj = l_inj;

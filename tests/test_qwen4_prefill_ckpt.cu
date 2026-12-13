@@ -38,9 +38,11 @@ void set_env_var(const char* name, const char* value) {
 struct QuantEntry {
     int bits = 4;
     int group = 64;
+    bool meta8 = false;
     std::vector<int64_t> shape;
     uint64_t off_q = 0, nbytes_q = 0;
     uint64_t off_sm = 0, nbytes_sm = 0;
+    uint64_t off_rs = 0, nbytes_rs = 0;
 };
 
 struct DenseEntry {
@@ -74,7 +76,7 @@ public:
     }
 
     void add_quant(const std::string& name, const std::vector<float>& vals, int bits,
-                   const std::vector<int64_t>& shape, int group = 64) {
+                   const std::vector<int64_t>& shape, int group = 64, bool meta8 = false) {
         const int64_t width = shape.back();
         const int64_t rows = int64_t(vals.size()) / width;
         const int64_t chunks = width / 32;
@@ -82,9 +84,30 @@ public:
         const int qmax = (1 << bits) - 1;
 
         std::vector<uint32_t> packed(size_t(rows) * chunks * bits, 0);
-        std::vector<__half> sm(size_t(rows) * groups * 2);
+        std::vector<__half> sm(meta8 ? 0 : size_t(rows) * groups * 2);
+        std::vector<uint16_t> sm8(meta8 ? size_t(rows) * groups : 0);
+        std::vector<__half> rs(meta8 ? size_t(rows) : 0);
+        const float zlo = -0.25f * float(qmax);
+        const float zstep = float(1.5 * double(qmax) / 255.0);
 
         for (int64_t r = 0; r < rows; ++r) {
+            float rs_f = 1.0f;
+            if (meta8) {
+                float max_sc = 0.0f;
+                for (int64_t g = 0; g < groups; ++g) {
+                    const float* src = vals.data() + size_t(r) * width + g * group;
+                    float mn = src[0], mx = src[0];
+                    for (int i = 1; i < group; ++i) {
+                        mn = std::min(mn, src[i]);
+                        mx = std::max(mx, src[i]);
+                    }
+                    max_sc = std::max(max_sc, (mx - mn) / float(qmax));
+                }
+                __half rsh = __float2half(std::max(1e-8f, max_sc * 1.25f));
+                if (__half2float(rsh) <= 0.0f) rsh = __float2half(1.0f);
+                rs[size_t(r)] = rsh;
+                rs_f = __half2float(rsh);
+            }
             for (int64_t g = 0; g < groups; ++g) {
                 const float* src = vals.data() + size_t(r) * width + g * group;
                 float mn = src[0], mx = src[0];
@@ -92,16 +115,28 @@ public:
                     mn = std::min(mn, src[i]);
                     mx = std::max(mx, src[i]);
                 }
-                __half s16 = __float2half((mx - mn) / float(qmax));
-                __half m16 = __float2half(mn);
-                float sf = __half2float(s16);
-                if (sf <= 0.0f) {
-                    sf = 1.0f;
-                    s16 = __float2half(1.0f);
+                float sf = 1.0f, mf = 0.0f;
+                if (!meta8) {
+                    __half s16 = __float2half((mx - mn) / float(qmax));
+                    __half m16 = __float2half(mn);
+                    sf = __half2float(s16);
+                    if (sf <= 0.0f) {
+                        sf = 1.0f;
+                        s16 = __float2half(1.0f);
+                    }
+                    mf = __half2float(m16);
+                    sm[(size_t(r) * groups + g) * 2 + 0] = s16;
+                    sm[(size_t(r) * groups + g) * 2 + 1] = m16;
+                } else {
+                    const float sc = (mx - mn) / float(qmax);
+                    const float u = rs_f / 255.0f;
+                    const int s8 = std::clamp(int(std::lround(sc / u)), 1, 255);
+                    sf = float(s8) * u;
+                    const float z = -mn / sf;
+                    const int z8 = std::clamp(int(std::lround((z - zlo) / zstep)), 0, 255);
+                    mf = -(sf * (float(z8) * zstep + zlo));
+                    sm8[size_t(r) * groups + g] = uint16_t(s8 | (z8 << 8));
                 }
-                const float mf = __half2float(m16);
-                sm[(size_t(r) * groups + g) * 2 + 0] = s16;
-                sm[(size_t(r) * groups + g) * 2 + 1] = m16;
 
                 for (int i = 0; i < group; ++i) {
                     const int k = int(g * group + i);
@@ -123,11 +158,19 @@ public:
         QuantEntry e;
         e.bits = bits;
         e.group = group;
+        e.meta8 = meta8;
         e.shape = shape;
         e.nbytes_q = packed.size() * sizeof(uint32_t);
         e.off_q = append_bytes(packed.data(), e.nbytes_q);
-        e.nbytes_sm = sm.size() * sizeof(__half);
-        e.off_sm = append_bytes(sm.data(), e.nbytes_sm);
+        if (meta8) {
+            e.nbytes_sm = sm8.size() * sizeof(uint16_t);
+            e.off_sm = append_bytes(sm8.data(), e.nbytes_sm);
+            e.nbytes_rs = rs.size() * sizeof(__half);
+            e.off_rs = append_bytes(rs.data(), e.nbytes_rs);
+        } else {
+            e.nbytes_sm = sm.size() * sizeof(__half);
+            e.off_sm = append_bytes(sm.data(), e.nbytes_sm);
+        }
         quant_.emplace_back(name, std::move(e));
     }
 
@@ -156,7 +199,11 @@ public:
             ss << "\"" << name << "\":{\"kind\":\"q\",\"bits\":" << e.bits << ",\"group\":" << e.group << ",\"shape\":";
             write_shape(e.shape);
             ss << ",\"off_q\":" << e.off_q << ",\"nbytes_q\":" << e.nbytes_q
-               << ",\"off_sm\":" << e.off_sm << ",\"nbytes_sm\":" << e.nbytes_sm << "}";
+               << ",\"off_sm\":" << e.off_sm << ",\"nbytes_sm\":" << e.nbytes_sm;
+            if (e.meta8) {
+                ss << ",\"meta\":\"s8z8\",\"off_rs\":" << e.off_rs << ",\"nbytes_rs\":" << e.nbytes_rs;
+            }
+            ss << "}";
         }
         ss << "}}";
         const std::string hdr = ss.str();
@@ -231,50 +278,53 @@ std::vector<float> rand_vec(std::mt19937& rng, size_t n, float scale) {
     return out;
 }
 
-void write_mixer(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, bool inject, std::mt19937& rng) {
+void write_mixer(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, bool inject, std::mt19937& rng,
+                 bool meta8 = false) {
     const int f = d.hidden * d.streams;
     w.add_f32(p + "hc_norm.weight", rand_vec(rng, f, 0.05f), {f});
-    w.add_quant(p + "input_mix_weight_down.weight", rand_vec(rng, size_t(d.mix_rank) * f, 0.08f), 4, {d.mix_rank, f});
-    w.add_quant(p + "input_mix_weight_up.weight", rand_vec(rng, size_t(f) * d.mix_rank, 0.08f), 4, {f, d.mix_rank});
+    w.add_quant(p + "input_mix_weight_down.weight", rand_vec(rng, size_t(d.mix_rank) * f, 0.08f), 4, {d.mix_rank, f}, 64, meta8);
+    w.add_quant(p + "input_mix_weight_up.weight", rand_vec(rng, size_t(f) * d.mix_rank, 0.08f), 4, {f, d.mix_rank}, 64, meta8);
     if (inject) {
         w.add_f32(p + "block_inject_weight.weight", rand_vec(rng, size_t(d.streams) * f, 0.05f), {d.streams, f});
     }
 }
 
-void write_moe(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng) {
+void write_moe(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng,
+               bool meta8 = false, int expert_gu_group = 64) {
     w.add_f32(p + "gate.weight", rand_vec(rng, size_t(d.experts) * d.hidden, 0.1f), {d.experts, d.hidden});
     w.add_f32(p + "shared_expert_gate.weight", rand_vec(rng, d.hidden, 0.1f), {d.hidden});
     w.add_quant(p + "experts.gate_up_proj",
                 rand_vec(rng, size_t(d.experts) * 2 * d.inter * d.hidden, 0.08f),
-                3, {d.experts, 2 * d.inter, d.hidden});
+                3, {d.experts, 2 * d.inter, d.hidden}, expert_gu_group, meta8);
     w.add_quant(p + "experts.down_proj",
                 rand_vec(rng, size_t(d.experts) * d.hidden * d.inter, 0.08f),
-                3, {d.experts, d.hidden, d.inter});
+                3, {d.experts, d.hidden, d.inter}, 64, meta8);
     w.add_quant(p + "shared_expert.gate_proj.weight", rand_vec(rng, size_t(d.shared_width) * d.hidden, 0.08f),
-                4, {d.shared_width, d.hidden});
+                4, {d.shared_width, d.hidden}, 64, meta8);
     w.add_quant(p + "shared_expert.up_proj.weight", rand_vec(rng, size_t(d.shared_width) * d.hidden, 0.08f),
-                4, {d.shared_width, d.hidden});
+                4, {d.shared_width, d.hidden}, 64, meta8);
     w.add_quant(p + "shared_expert.down_proj.weight", rand_vec(rng, size_t(d.hidden) * d.shared_width, 0.08f),
-                4, {d.hidden, d.shared_width});
+                4, {d.hidden, d.shared_width}, 64, meta8);
 }
 
-void write_sparse(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng) {
+void write_sparse(SyntheticQvWriter& w, const std::string& p, const ModelDims& d, std::mt19937& rng, bool meta8 = false) {
     const int qwidth = d.n_heads * d.head_dim;
     const int kv = d.n_kv_heads * d.head_dim;
-    w.add_quant(p + "q_proj.weight", rand_vec(rng, size_t(2 * qwidth) * d.hidden, 0.08f), 4, {2 * qwidth, d.hidden});
-    w.add_quant(p + "k_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden});
-    w.add_quant(p + "v_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden});
+    w.add_quant(p + "q_proj.weight", rand_vec(rng, size_t(2 * qwidth) * d.hidden, 0.08f), 4, {2 * qwidth, d.hidden}, 64, meta8);
+    w.add_quant(p + "k_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden}, 64, meta8);
+    w.add_quant(p + "v_proj.weight", rand_vec(rng, size_t(kv) * d.hidden, 0.08f), 4, {kv, d.hidden}, 64, meta8);
     w.add_quant(p + "indexer.index_qk_proj.weight",
                 rand_vec(rng, size_t(d.index_heads + 1) * d.index_dim * d.hidden, 0.08f),
-                4, {(d.index_heads + 1) * d.index_dim, d.hidden});
-    w.add_quant(p + "o_proj.weight", rand_vec(rng, size_t(d.hidden) * qwidth, 0.08f), 4, {d.hidden, qwidth});
+                4, {(d.index_heads + 1) * d.index_dim, d.hidden}, 64, meta8);
+    w.add_quant(p + "o_proj.weight", rand_vec(rng, size_t(d.hidden) * qwidth, 0.08f), 4, {d.hidden, qwidth}, 64, meta8);
     w.add_f32(p + "q_norm.weight", rand_vec(rng, d.head_dim, 0.05f), {d.head_dim});
     w.add_f32(p + "k_norm.weight", rand_vec(rng, d.head_dim, 0.05f), {d.head_dim});
     w.add_f32(p + "indexer.q_layernorm.weight", rand_vec(rng, d.index_dim, 0.05f), {d.index_dim});
     w.add_f32(p + "indexer.k_layernorm.weight", rand_vec(rng, d.index_dim, 0.05f), {d.index_dim});
 }
 
-void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d) {
+void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d,
+                           bool meta8 = false, int expert_gu_group = 64) {
     std::filesystem::create_directories(dir);
     std::mt19937 rng(20261209);
     const int f = d.hidden * d.streams;
@@ -324,22 +374,22 @@ void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d)
     {
         SyntheticQvWriter w(dir / "tiny-qwen4.qv");
         const std::string lm = "model.language_model.";
-        w.add_quant(lm + "embed_tokens.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.1f), 4, {d.vocab, d.hidden});
-        w.add_quant("lm_head.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.25f), 4, {d.vocab, d.hidden});
-        write_mixer(w, lm + "hyper_connection_mixer.", d, false, rng);
+        w.add_quant(lm + "embed_tokens.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.1f), 4, {d.vocab, d.hidden}, 64, meta8);
+        w.add_quant("lm_head.weight", rand_vec(rng, size_t(d.vocab) * d.hidden, 0.25f), 4, {d.vocab, d.hidden}, 64, meta8);
+        write_mixer(w, lm + "hyper_connection_mixer.", d, false, rng, meta8);
 
         for (int i = 0; i < d.n_layers; ++i) {
             const std::string b = lm + "layers." + std::to_string(i) + ".";
-            write_mixer(w, b + "attn_hyper_connection.", d, true, rng);
-            write_mixer(w, b + "mlp_hyper_connection.", d, true, rng);
-            write_moe(w, b + "mlp.", d, rng);
+            write_mixer(w, b + "attn_hyper_connection.", d, true, rng, meta8);
+            write_mixer(w, b + "mlp_hyper_connection.", d, true, rng, meta8);
+            write_moe(w, b + "mlp.", d, rng, meta8, expert_gu_group);
             if (i == 3) {
-                write_sparse(w, b + "self_attn.", d, rng);
+                write_sparse(w, b + "self_attn.", d, rng, meta8);
             } else {
                 const std::string la = b + "linear_attn.";
-                w.add_quant(la + "in_proj_qkv.weight", rand_vec(rng, size_t(lin_w) * d.hidden, 0.08f), 4, {lin_w, d.hidden});
-                w.add_quant(la + "in_proj_z.weight", rand_vec(rng, size_t(v_w) * d.hidden, 0.08f), 4, {v_w, d.hidden});
-                w.add_quant(la + "out_proj.weight", rand_vec(rng, size_t(d.hidden) * v_w, 0.08f), 4, {d.hidden, v_w});
+                w.add_quant(la + "in_proj_qkv.weight", rand_vec(rng, size_t(lin_w) * d.hidden, 0.08f), 4, {lin_w, d.hidden}, 64, meta8);
+                w.add_quant(la + "in_proj_z.weight", rand_vec(rng, size_t(v_w) * d.hidden, 0.08f), 4, {v_w, d.hidden}, 64, meta8);
+                w.add_quant(la + "out_proj.weight", rand_vec(rng, size_t(d.hidden) * v_w, 0.08f), 4, {d.hidden, v_w}, 64, meta8);
                 w.add_f16(la + "in_proj_a.weight", rand_vec(rng, size_t(d.lin_v_heads) * d.hidden, 0.08f), {d.lin_v_heads, d.hidden});
                 w.add_f16(la + "in_proj_b.weight", rand_vec(rng, size_t(d.lin_v_heads) * d.hidden, 0.08f), {d.lin_v_heads, d.hidden});
                 w.add_f32(la + "conv1d.weight", rand_vec(rng, size_t(lin_w) * d.conv_k, 0.1f), {lin_w, d.conv_k});
@@ -349,8 +399,8 @@ void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d)
             }
             if (i == 2) {
                 const std::string p = b + "ple.";
-                w.add_quant(p + "key_proj.weight", rand_vec(rng, size_t(f) * d.ple_width, 0.08f), 4, {f, d.ple_width});
-                w.add_quant(p + "value_proj.weight", rand_vec(rng, size_t(d.hidden) * d.ple_width, 0.08f), 4, {d.hidden, d.ple_width});
+                w.add_quant(p + "key_proj.weight", rand_vec(rng, size_t(f) * d.ple_width, 0.08f), 4, {f, d.ple_width}, 64, meta8);
+                w.add_quant(p + "value_proj.weight", rand_vec(rng, size_t(d.hidden) * d.ple_width, 0.08f), 4, {d.hidden, d.ple_width}, 64, meta8);
                 w.add_f32(p + "norm_key.weight", rand_vec(rng, f, 0.05f), {f});
                 w.add_f32(p + "norm_query.weight", rand_vec(rng, f, 0.05f), {f});
                 w.add_f32(p + "norm_conv.weight", rand_vec(rng, f, 0.05f), {f});
@@ -390,13 +440,13 @@ void write_synthetic_model(const std::filesystem::path& dir, const ModelDims& d)
     {
         SyntheticQvWriter w(dir / "tiny-qwen4-mtp.qv");
         const std::string m0 = "mtp.layers.0.";
-        write_mixer(w, m0 + "attn_hyper_connection.", d, true, rng);
-        write_mixer(w, m0 + "mlp_hyper_connection.", d, true, rng);
-        write_moe(w, m0 + "mlp.", d, rng);
-        write_sparse(w, m0 + "self_attn.", d, rng);
-        write_mixer(w, "mtp.hyper_connection_mixer.", d, false, rng);
-        w.add_quant("mtp.fc_embedding.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden});
-        w.add_quant("mtp.fc_hidden.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden});
+        write_mixer(w, m0 + "attn_hyper_connection.", d, true, rng, meta8);
+        write_mixer(w, m0 + "mlp_hyper_connection.", d, true, rng, meta8);
+        write_moe(w, m0 + "mlp.", d, rng, meta8, expert_gu_group);
+        write_sparse(w, m0 + "self_attn.", d, rng, meta8);
+        write_mixer(w, "mtp.hyper_connection_mixer.", d, false, rng, meta8);
+        w.add_quant("mtp.fc_embedding.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden}, 64, meta8);
+        w.add_quant("mtp.fc_hidden.weight", rand_vec(rng, size_t(d.hidden) * d.hidden, 0.08f), 4, {d.hidden, d.hidden}, 64, meta8);
         w.add_f32("mtp.pre_fc_norm_embedding.weight", rand_vec(rng, d.hidden, 0.05f), {d.hidden});
         w.add_f32("mtp.pre_fc_norm_hidden.weight", rand_vec(rng, f, 0.05f), {f});
         w.write(base_cfg("qwen4_mtp"));
@@ -2071,6 +2121,83 @@ int main() try {
             check_cond("apply_logit_deltas + apply_logit_ban_mask exact parity", inf_ok && max_d == 0.0);
 
             cudaFree(d_lg); cudaFree(d_ids); cudaFree(d_del); cudaFree(d_msk);
+        }
+
+        // 8) meta8 (s8z8) + g128 end-to-end parity across prefill, MTP verify_pair, CUDA Graph, and MoE DMA offload
+        {
+            std::printf("Running Qwen4 meta8 + g128 parity suite (VRAM + DMA offload + MTP)\n");
+            const auto dir_m8 = tmp_dir / "meta8_g128";
+            write_synthetic_model(dir_m8, dims, true, 128);
+            const auto mf_m8 = qv::ModelFile::open((dir_m8 / "tiny-qwen4.qv").string());
+
+            qv::EngineOptions opt_m8;
+            opt_m8.max_ctx = 64;
+            opt_m8.n_seq = 1;
+            opt_m8.mtp = true;
+            opt_m8.mtp_depth = 1;
+
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "0");
+            set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "");
+            auto eng_step = qv::make_cuda_engine(mf_m8, opt_m8);
+            eng_step->reset();
+            for (int p = 0; p < T; ++p) eng_step->step(prompt[p], p);
+            std::vector<float> step_logits;
+            eng_step->logits(step_logits);
+            std::vector<int> plain_ids;
+            std::vector<float> plain_last;
+            int tok = argmax_host(step_logits);
+            plain_ids.push_back(tok);
+            for (int i = 1; i < 8; ++i) {
+                eng_step->step(tok, T + i - 1);
+                std::vector<float> lg;
+                eng_step->logits(lg);
+                tok = argmax_host(lg);
+                plain_ids.push_back(tok);
+            }
+            eng_step->step(plain_ids.back(), T + 7);
+            eng_step->logits(plain_last);
+
+            set_env_var("QV_QWEN4_BATCH_PREFILL", "1");
+            auto eng_vram = qv::make_cuda_engine(mf_m8, opt_m8);
+            eng_vram->reset();
+            eng_vram->prefill(prompt.data(), T, 0);
+            std::vector<float> vram_pf;
+            eng_vram->logits(vram_pf);
+            const auto vram_gen = generate(*eng_vram, T, 8);
+            const double pf_err = rel_err(vram_pf, step_logits);
+            const double gen_err = rel_err(vram_gen.logits, plain_last);
+            std::printf("    meta8+g128 VRAM: prefill relerr=%.3e gen relerr=%.3e\n", pf_err, gen_err);
+            check_cond("meta8+g128 prefill vs step relerr <= 2e-2", pf_err <= 2e-2);
+            check_cond("meta8+g128 MTP decode_greedy ids == plain step", vram_gen.ids == plain_ids);
+            check_cond("meta8+g128 MTP logits relerr <= 2e-2", gen_err <= 2e-2);
+
+            qv::SpecSamplingParams ssp;
+            ssp.temperature = 1.0f;
+            ssp.top_k = 20;
+            ssp.top_p = 0.95f;
+            ssp.seed = 42;
+            ssp.dry.multiplier = 0.8f;
+            ssp.dry.base = 1.1f;
+            ssp.dry.allowed_length = 4;
+            ssp.dry.penalty_last_n = 64;
+            ssp.dry.history.assign(prompt.begin(), prompt.end());
+            eng_vram->reset();
+            eng_vram->prefill(prompt.data(), T, 0);
+            std::vector<int> spec_out;
+            eng_vram->decode_speculative(eng_vram->argmax(), T, 6, ssp, spec_out);
+            check_cond("meta8+g128 MTP speculative decode returns tokens", !spec_out.empty());
+
+            // Full MoE host offload (exercises DMA staging of uint16 sm8 + fp16 rs + g128)
+            set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "0");
+            auto eng_dma = qv::make_cuda_engine(mf_m8, opt_m8);
+            eng_dma->reset();
+            eng_dma->prefill(prompt.data(), T, 0);
+            const auto dma_gen = generate(*eng_dma, T, 8);
+            const double dma_err = rel_err(dma_gen.logits, vram_gen.logits);
+            std::printf("    meta8+g128 DMA offload vs VRAM relerr=%.3e\n", dma_err);
+            check_cond("meta8+g128 DMA offload ids == VRAM ids", dma_gen.ids == vram_gen.ids);
+            check_cond("meta8+g128 DMA offload logits relerr <= 1e-3", dma_err <= 1e-3);
+            set_env_var("QV_QWEN4_WEIGHT_VRAM_MIB", "");
         }
 
         cudaStreamDestroy(stream);
