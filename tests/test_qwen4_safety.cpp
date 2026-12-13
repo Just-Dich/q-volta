@@ -217,11 +217,191 @@ void test_asian_ban_utf8() {
         CHECK(!qv::token_has_asian_script_utf8(std::string(1, (char)b)));
     }
 }
+
+void test_dry_multi_hit() {
+    // 6-token core anchor repeating with different prefix wrappers ("OK.", "let me try:", "......")
+    // while allowed_length = 28 stays well above single match length.
+    const std::vector<int> core = {101, 102, 103, 104, 105, 106};
+    const int next_tok = 107;
+    auto build_hist = [&](int repeats) {
+        std::vector<int> h;
+        for (int r = 0; r < repeats; ++r) {
+            h.push_back(500 + r);
+            h.push_back(600 + r);
+            h.insert(h.end(), core.begin(), core.end());
+            if (r + 1 < repeats) h.push_back(next_tok);
+        }
+        return h;
+    };
+
+    // 1. With repeat_length = 0, exact DRY ignores 6-token matches when allowed_length = 28
+    {
+        auto h6 = build_hist(6);
+        std::vector<std::pair<int, float>> out;
+        qv::compute_dry_penalties(h6.data(), h6.size(), 0.8f, 1.1f, 28, 256, {}, out, 0, 3, 2.0f);
+        CHECK(out.empty());
+    }
+
+    // 2. Multi-hit progression: 1-2 prior hits -> 0; 3,4,5,6 prior hits -> -0.8, -1.6, -3.2, -6.4
+    {
+        for (int past : {1, 2}) {
+            auto h = build_hist(past + 1);
+            std::vector<std::pair<int, float>> out;
+            qv::compute_dry_penalties(h.data(), h.size(), 0.8f, 1.1f, 28, 256, {}, out, 6, 3, 2.0f);
+            CHECK(out.empty());
+        }
+        const float expected[4] = {-0.8f, -1.6f, -3.2f, -6.4f};
+        for (int idx = 0; idx < 4; ++idx) {
+            const int past = 3 + idx;
+            auto h = build_hist(past + 1);
+            std::vector<std::pair<int, float>> out;
+            qv::compute_dry_penalties(h.data(), h.size(), 0.8f, 1.1f, 28, 256, {}, out, 6, 3, 2.0f);
+            auto m = to_map(out);
+            CHECK(m.count(next_tok) == 1);
+            CHECK(std::fabs(m[next_tok] - expected[idx]) < 1e-4f);
+        }
+    }
+
+    // 3. 30 prior hits stays finite and clamped at >= -1000.0f
+    {
+        auto h31 = build_hist(31);
+        std::vector<std::pair<int, float>> out;
+        qv::compute_dry_penalties(h31.data(), h31.size(), 0.8f, 1.1f, 28, 256, {}, out, 6, 3, 2.0f);
+        auto m = to_map(out);
+        CHECK(m.count(next_tok) == 1);
+        CHECK(std::isfinite(m[next_tok]) && m[next_tok] >= -1000.0f && m[next_tok] <= -999.0f);
+    }
+
+    // 4. Sampler::sample applies multi-hit inside reasoning and skips it when dry_content_multiplier == 0
+    {
+        auto gen = build_hist(6);
+        qv::SamplingParams sp;
+        sp.temperature = 0.0f;
+        sp.dry_multiplier = 2.0f;
+        sp.dry_content_multiplier = 0.0f;
+        sp.dry_base = 1.1f;
+        sp.dry_allowed_length = 28;
+        sp.dry_penalty_last_n = 256;
+        sp.dry_repeat_length = 6;
+        sp.dry_repeat_count = 3;
+        sp.dry_repeat_base = 2.0f;
+        sp.samplers = {"dry", "temperature"};
+
+        std::vector<float> logits(1000, 0.0f);
+        logits[next_tok] = 5.0f;
+        logits[200] = 3.0f;
+
+        qv::Sampler s(sp, {});
+        for (int t : gen) s.accept(t);
+
+        s.set_dry_in_reasoning(false);
+        std::vector<float> lc = logits;
+        CHECK(s.sample(lc) == next_tok);
+
+        s.set_dry_in_reasoning(true);
+        std::vector<float> lr = logits;
+        // 5 prior hits -> -2.0 * 2^(5-3) = -8.0 -> next_tok drops to -3.0 < 3.0 (200)
+        CHECK(s.sample(lr) == 200);
+    }
+}
+
+void test_reasoning_loop_guard() {
+    // 1. Guards: shorter than window / disabled
+    {
+        std::vector<int> short_toks(100, 42);
+        CHECK(!qv::detect_reasoning_loop(short_toks.data(), short_toks.size(), 256, 0.40f, 10).triggered);
+        CHECK(!qv::detect_reasoning_loop(short_toks.data(), short_toks.size(), 0, 0.40f, 10).triggered);
+        std::vector<int> full_toks(256, 42);
+        CHECK(!qv::detect_reasoning_loop(full_toks.data(), full_toks.size(), 256, 0.0f, 0).triggered);
+    }
+
+    // 2. Normal 300-token reasoning with a recurring suffix ("= 10 ✓\n") 5 times -> safe
+    {
+        std::vector<int> norm;
+        int id = 1000;
+        for (int sent = 0; sent < 20; ++sent) {
+            for (int k = 0; k < 12; ++k) norm.push_back(id++);
+            if (sent < 5) {
+                norm.push_back(10);
+                norm.push_back(11);
+                norm.push_back(12);
+                norm.push_back(13);
+            } else {
+                norm.push_back(id++);
+                norm.push_back(id++);
+                norm.push_back(id++);
+            }
+        }
+        auto res = qv::detect_reasoning_loop(norm.data(), norm.size(), 256, 0.40f, 10);
+        CHECK(!res.triggered);
+        CHECK(res.unique_ratio > 0.70f);
+    }
+
+    // 3. Single-token separator ("====...") of length 30 in normal text -> safe (trivial 4-gram excluded from repeats)
+    {
+        std::vector<int> sep;
+        for (int i = 0; i < 120; ++i) sep.push_back(2000 + i);
+        for (int i = 0; i < 30; ++i) sep.push_back(77);
+        for (int i = 0; i < 120; ++i) sep.push_back(3000 + i);
+        auto res = qv::detect_reasoning_loop(sep.data(), sep.size(), 256, 0.40f, 10);
+        CHECK(!res.triggered);
+        CHECK(res.max_repeats < 10);
+    }
+
+    // 4. Single-token infinite loop (256 identical tokens) -> triggered via unique_ratio
+    {
+        std::vector<int> same(256, 99);
+        auto res = qv::detect_reasoning_loop(same.data(), same.size(), 256, 0.40f, 10);
+        CHECK(res.triggered);
+        CHECK(res.unique_ratio < 0.05f);
+    }
+
+    // 5. Mutated "Древний Рим..." loop (prefixes vary: "OK.", "Let me write:", "......") -> triggered
+    {
+        std::vector<int> mut;
+        int pfx = 5000;
+        for (int rep = 0; rep < 32; ++rep) {
+            mut.push_back(pfx++);
+            if (rep % 3 == 0) mut.push_back(pfx++);
+            for (int t : {101, 102, 103, 104, 105, 106}) mut.push_back(t);
+            mut.push_back(rep % 4 == 0 ? 801 : 800);
+        }
+        CHECK(mut.size() >= 256);
+        auto res = qv::detect_reasoning_loop(mut.data(), mut.size(), 256, 0.40f, 10);
+        CHECK(res.triggered);
+    }
+
+    // 6. Slow paraphrased loop: ~18 unique filler tokens + 6-token anchor repeated 10 times in 256 tokens -> triggered via max_repeats >= 10
+    {
+        std::vector<int> slow;
+        int uniq_id = 6000;
+        for (int rep = 0; rep < 11; ++rep) {
+            for (int f = 0; f < 18; ++f) slow.push_back(uniq_id++);
+            for (int t : {201, 202, 203, 204, 205, 206}) slow.push_back(t);
+        }
+        auto res = qv::detect_reasoning_loop(slow.data(), slow.size(), 256, 0.40f, 10);
+        CHECK(res.unique_ratio >= 0.40f);
+        CHECK(res.max_repeats >= 10);
+        CHECK(res.triggered);
+    }
+
+    // 7. Long-period loop: 40-token block repeated 6.5 times in 256 tokens -> triggered via unique_ratio < 0.40
+    {
+        std::vector<int> lp;
+        for (int i = 0; i < 256; ++i) lp.push_back(7000 + (i % 40));
+        auto res = qv::detect_reasoning_loop(lp.data(), lp.size(), 256, 0.40f, 10);
+        CHECK(res.unique_ratio < 0.40f);
+        CHECK(res.max_repeats < 10);
+        CHECK(res.triggered);
+    }
+}
 }  // namespace
 
 int main() {
     test_dry_penalties_and_breakers();
     test_asian_ban_utf8();
+    test_dry_multi_hit();
+    test_reasoning_loop_guard();
     std::printf("%d checks, %d failed\n", g_n, g_fail);
     return g_fail ? 1 : 0;
 }

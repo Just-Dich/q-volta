@@ -59,6 +59,9 @@ struct SamplingParams {
     float dry_content_base = 0.0f;         // < 1.0: inherit dry_base
     int dry_allowed_length = 2;
     int dry_penalty_last_n = 64;    // 0 = disabled, -1 = whole context
+    int dry_repeat_length = 0;      // 0 = disabled; min suffix len for multi-hit DRY
+    int dry_repeat_count = 3;       // min prior occurrences in window before multi-hit penalty triggers
+    float dry_repeat_base = 2.0f;   // exponential base per extra occurrence above dry_repeat_count
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
     std::vector<std::vector<int>> dry_breaker_tokens;  // tokenised sequence breakers (first token is what matters)
     std::vector<int> dry_breaker_ids;                  // sorted, deduplicated expanded breaker token ids

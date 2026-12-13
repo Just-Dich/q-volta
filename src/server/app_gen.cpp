@@ -369,6 +369,9 @@ Value App::gen_settings(const Task& t, int flavor) const {  // flavor 0: complet
     o.set("dry_content_base", f(s.dry_content_base));
     o.set("dry_allowed_length", s.dry_allowed_length);
     o.set("dry_penalty_last_n", s.dry_penalty_last_n);
+    o.set("dry_repeat_length", s.dry_repeat_length);
+    o.set("dry_repeat_count", s.dry_repeat_count);
+    o.set("dry_repeat_base", f(s.dry_repeat_base));
     if (flavor == 0) { Value a = Value::array(); for (auto& x : s.dry_sequence_breakers) a.push(x); o.set("dry_sequence_breakers", std::move(a)); }
     o.set("mirostat", s.mirostat);
     o.set("mirostat_tau", f(s.mirostat_tau));
@@ -401,6 +404,9 @@ Value App::gen_settings(const Task& t, int flavor) const {  // flavor 0: complet
     }
     o.set("chat_format", "Content-only");
     o.set("reasoning_format", t.reasoning_format);
+    o.set("reasoning_loop_window", t.reasoning_loop_window);
+    o.set("reasoning_loop_unique", f(t.reasoning_loop_unique));
+    o.set("reasoning_loop_repeats", t.reasoning_loop_repeats);
     o.set("reasoning_in_content", false);
     o.set("generation_prompt", "");
     Value sa = Value::array();
@@ -501,6 +507,9 @@ void App::parse_sampling(const Value& bv, Task& t) {
     s.dry_content_base = (float)b.num("dry_content_base", o.dry_content_base);
     s.dry_allowed_length = b.integer("dry_allowed_length", o.dry_allowed_length);
     s.dry_penalty_last_n = b.integer("dry_penalty_last_n", o.dry_penalty_last_n);
+    s.dry_repeat_length = std::max(0, b.integer("dry_repeat_length", o.dry_repeat_length));
+    s.dry_repeat_count = std::max(0, b.integer("dry_repeat_count", o.dry_repeat_count));
+    s.dry_repeat_base = (float)b.num("dry_repeat_base", o.dry_repeat_base);
     s.dry_sequence_breakers = o.dry_sequence_breakers;
     if (const Value* v = b.g("dry_sequence_breakers")) {
         if (!v->is_array()) type_err("dry_sequence_breakers", "array", *v);
@@ -768,6 +777,9 @@ Task App::parse_task(const Value& body, Kind kind) {
         t.think_end_by_token = (model_arch != "mock" && te_id >= 0 && tok.is_added(te_id));
         t.reasoning_budget = o.reasoning_budget;
         t.reasoning_budget_msg = o.reasoning_budget_message;
+        t.reasoning_loop_window = std::max(0, b.integer("reasoning_loop_window", o.reasoning_loop_window));
+        t.reasoning_loop_unique = (float)b.num("reasoning_loop_unique", o.reasoning_loop_unique);
+        t.reasoning_loop_repeats = std::max(0, b.integer("reasoning_loop_repeats", o.reasoning_loop_repeats));
         t.stops.insert(t.stops.end(), co.additional_stops.begin(), co.additional_stops.end());
         t.tool_fmt = co.tool_format;
         if (has_tools) {
@@ -1278,7 +1290,9 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
             bool drain_la = false;           // lazy grammar fired inside a greedy MTP lookahead whose remaining tokens the grammar accepts (see below)
             const bool spec_was_ok = spec_ok;
             int reason_toks = 0;
+            size_t reason_start = t.thinking_open ? 0 : std::string::npos;
             bool budget_hit = false;
+            bool loop_guard_hit = false;
             const int think_end_id = (t.think_end_by_token && !t.think_end.empty()) ? tok.token_id(t.think_end) : -1;
             size_t think_end_offset = std::string::npos;
             auto in_reasoning = [&]() -> bool {  // is the model currently inside its thinking block (prompt-opened or self-opened, not yet closed)?
@@ -1503,14 +1517,36 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                         std::fprintf(stderr, "[qv_server] lazy grammar triggered inside mtp_gram at gen=%d (continuing MTP)\n", n);
                     }
                 }
-                // --reasoning-budget N: after N tokens inside the thinking block close it (optional message first), like llama-server's budget sampler
-                if (forced.empty() && !budget_hit && t.reasoning_budget > 0 && in_reasoning()) {
-                    if (++reason_toks >= t.reasoning_budget) {
-                        budget_hit = true;
+                // --reasoning-budget N & reasoning loop-guard: close thinking block cleanly at chunk boundary
+                if (forced.empty() && !budget_hit && in_reasoning()) {
+                    if (reason_start == std::string::npos && !r.tokens.empty()) reason_start = r.tokens.size() - 1;
+                    ++reason_toks;
+                    auto close_thinking = [&]() {
                         const bool ink = t.tool_fmt == ToolFormat::Inkling;
                         const std::string tail = ink ? "<|end_message|><|message_model|><|content_text|>" : "\n" + t.think_end + "\n\n";
                         auto ids = tok.encode((t.reasoning_budget_msg.empty() ? std::string() : (ink ? t.reasoning_budget_msg : "\n" + t.reasoning_budget_msg)) + tail, true);
                         forced.assign(ids.begin(), ids.end());
+                    };
+                    if (t.reasoning_budget > 0 && reason_toks >= t.reasoning_budget) {
+                        budget_hit = true;
+                        close_thinking();
+                    } else if (!loop_guard_hit && t.reasoning_loop_window >= 8 && (!use_chunk || la >= lookahead.size()) &&
+                               reason_start != std::string::npos && r.tokens.size() > reason_start &&
+                               (r.tokens.size() - reason_start) >= (size_t)t.reasoning_loop_window) {
+                        const auto lg_res = qv::detect_reasoning_loop(
+                            r.tokens.data() + reason_start, r.tokens.size() - reason_start,
+                            t.reasoning_loop_window, t.reasoning_loop_unique, t.reasoning_loop_repeats);
+                        if (lg_res.triggered) {
+                            loop_guard_hit = true;
+                            budget_hit = true;
+                            close_thinking();
+                            if (!o.log_disable) {
+                                std::fprintf(stderr,
+                                             "[qv_server] slot %d reasoning loop guard triggered at gen=%d "
+                                             "(reason_toks=%d, window=%d, unique_4gram=%.2f, max_4gram_hits=%d); closing thinking block\n",
+                                             sid, n, reason_toks, t.reasoning_loop_window, lg_res.unique_ratio, lg_res.max_repeats);
+                            }
+                        }
                     }
                 }
                 // ---- next token
@@ -1568,6 +1604,9 @@ GenResult App::generate(Task& t, const std::function<bool()>& alive, const std::
                                 ssp.dry.base = eff_dry_base;
                                 ssp.dry.allowed_length = t.sp.dry_allowed_length;
                                 ssp.dry.penalty_last_n = t.sp.dry_penalty_last_n;
+                                ssp.dry.repeat_length = t.sp.dry_repeat_length;
+                                ssp.dry.repeat_count = t.sp.dry_repeat_count;
+                                ssp.dry.repeat_base = t.sp.dry_repeat_base;
                                 if (!t.sp.dry_breaker_ids.empty()) {
                                     ssp.dry.breaker_ids = t.sp.dry_breaker_ids;
                                 } else {

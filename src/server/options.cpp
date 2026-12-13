@@ -45,6 +45,8 @@ const OwnFlag kOwn[] = {
     {"--qwen4-no-asian-tokens", "qwen4-no-asian-tokens", 0}, {"--no-qwen4-no-asian-tokens", "no-qwen4-no-asian-tokens", 0},
     {"--checkpoint-mlock", "checkpoint-mlock", 0}, {"--no-checkpoint-mlock", "no-checkpoint-mlock", 0},
     {"--dry-content-multiplier", "dry-content-multiplier", 1}, {"--dry-content-base", "dry-content-base", 1},
+    {"--dry-repeat-length", "dry-repeat-length", 1}, {"--dry-repeat-count", "dry-repeat-count", 1}, {"--dry-repeat-base", "dry-repeat-base", 1},
+    {"--reasoning-loop-window", "reasoning-loop-window", 1}, {"--reasoning-loop-unique", "reasoning-loop-unique", 1}, {"--reasoning-loop-repeats", "reasoning-loop-repeats", 1},
 };
 
 std::string lower_ascii(std::string s) {
@@ -122,9 +124,9 @@ const std::set<std::string>& handled() {
     static const std::set<std::string> s = {
         "model", "models-preset", "models-max", "ctx-size", "threads", "threads-http", "n-gpu-layers", "gpu-layers", "batch-size", "ubatch-size", "host", "port", "api-key", "api-key-file",
         "alias", "parallel", "cont-batching", "cache-prompt", "jinja", "chat-template", "chat-template-file", "chat-template-kwargs", "reasoning-format",
-        "reasoning", "reasoning-budget", "reasoning-budget-message", "reasoning-effort", "metrics", "slots", "props", "embedding", "predict", "temp", "top-k", "top-p", "min-p",
+        "reasoning", "reasoning-budget", "reasoning-budget-message", "reasoning-loop-window", "reasoning-loop-unique", "reasoning-loop-repeats", "reasoning-effort", "metrics", "slots", "props", "embedding", "predict", "temp", "top-k", "top-p", "min-p",
         "typical", "top-nsigma", "xtc-probability", "xtc-threshold", "repeat-penalty", "repeat-last-n", "presence-penalty", "frequency-penalty",
-        "dry-multiplier", "dry-base", "dry-content-multiplier", "dry-content-base", "dry-allowed-length", "dry-penalty-last-n", "dry-sequence-breaker", "mirostat", "mirostat-lr", "mirostat-ent",
+        "dry-multiplier", "dry-base", "dry-content-multiplier", "dry-content-base", "dry-allowed-length", "dry-penalty-last-n", "dry-repeat-length", "dry-repeat-count", "dry-repeat-base", "dry-sequence-breaker", "mirostat", "mirostat-lr", "mirostat-ent",
         "dynatemp-range", "dynatemp-exp", "seed", "samplers", "ignore-eos", "logit-bias", "timeout", "path", "ui", "log-disable", "verbose", "log-verbosity",
         "slot-save-path", "special", "cors-origins", "cors-methods", "cors-headers", "cors-credentials", "api-prefix", "min-keep", "grammar", "grammar-file", "json-schema", "json-schema-file", "help", "version",
         "backend", "kv", "kv4-kmode", "mtp", "no-mtp", "mtp-grammar", "no-mtp-grammar", "mtp-depth", "mtp-max-ctx", "mtp-file", "prefill-chunk", "tokenizer", "no-embedded-defaults", "max-queue", "mock-text", "mock-loop", "mock-delay-us",
@@ -179,6 +181,9 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     } else if (c == "reasoning") o.reasoning = val == "on" || truthy(val) ? 1 : (val == "off" || falsey(val) ? 0 : -1);
     else if (c == "reasoning-budget") o.reasoning_budget = to_int(val, flag);
     else if (c == "reasoning-budget-message") o.reasoning_budget_message = val;
+    else if (c == "reasoning-loop-window") o.reasoning_loop_window = std::max(0, to_int(val, flag));
+    else if (c == "reasoning-loop-unique") o.reasoning_loop_unique = to_f(val, flag);
+    else if (c == "reasoning-loop-repeats") o.reasoning_loop_repeats = std::max(0, to_int(val, flag));
     else if (c == "reasoning-effort") o.reasoning_effort = val == "default" ? "" : val;
     else if (c == "metrics") o.metrics = true;
     else if (c == "slots") o.slots = !r.neg;
@@ -208,6 +213,9 @@ void apply(Options& o, const Resolved& r, const std::string& flag, const std::st
     }
     else if (c == "dry-allowed-length") o.dry_allowed_length = to_int(val, flag);
     else if (c == "dry-penalty-last-n") o.dry_penalty_last_n = to_int(val, flag);
+    else if (c == "dry-repeat-length") o.dry_repeat_length = std::max(0, to_int(val, flag));
+    else if (c == "dry-repeat-count") o.dry_repeat_count = std::max(0, to_int(val, flag));
+    else if (c == "dry-repeat-base") o.dry_repeat_base = to_f(val, flag);
     else if (c == "dry-sequence-breaker") { if (!o.dry_breakers_user) { o.dry_sequence_breakers.clear(); o.dry_breakers_user = true; } if (val != "none") o.dry_sequence_breakers.push_back(unescape_breaker(val)); }
     else if (c == "mirostat") o.mirostat = to_int(val, flag);
     else if (c == "mirostat-lr") o.mirostat_eta = to_f(val, flag);

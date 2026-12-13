@@ -72,6 +72,9 @@ struct Options {
     int reasoning = -1;                     // -1 auto, 0 off, 1 on
     int reasoning_budget = -1;
     std::string reasoning_budget_message;  // injected before the end-of-thinking marker when the budget is exhausted
+    int reasoning_loop_window = 0;       // --reasoning-loop-window N (N >= 8; 0 = off): sliding window inside thinking for 4-gram loop guard
+    float reasoning_loop_unique = 0.40f; // --reasoning-loop-unique F: trigger when unique 4-gram ratio < F (<= 0 disables)
+    int reasoning_loop_repeats = 10;     // --reasoning-loop-repeats N: trigger when any non-trivial 4-gram occurs >= N times in window (0 disables)
     std::string reasoning_effort;
     int max_queue = -1;                // Q-Volta: -1 = unbounded (llama behaviour), N>=0 = 503 beyond N waiting requests
     bool log_disable = false;
@@ -88,6 +91,8 @@ struct Options {
     float dry_multiplier = 0.0f, dry_base = 1.75f;
     float dry_content_multiplier = -1.0f, dry_content_base = 0.0f;  // <0 / <1.0 inherit dry_multiplier / dry_base
     int dry_allowed_length = 2, dry_penalty_last_n = 64;
+    int dry_repeat_length = 0, dry_repeat_count = 3;
+    float dry_repeat_base = 2.0f;
     std::vector<std::string> dry_sequence_breakers = {"\n", ":", "\"", "*"};
     bool dry_breakers_user = false;
     std::string grammar, json_schema;  // server-wide defaults (--grammar, --json-schema)

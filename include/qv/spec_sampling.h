@@ -16,6 +16,9 @@ struct DryParams {
     float base = 1.75f;            // < 1.0 disabled
     int allowed_length = 2;
     int penalty_last_n = 64;       // 0 disabled, < 0 whole history
+    int repeat_length = 0;         // 0 = disabled; min suffix len for multi-hit DRY
+    int repeat_count = 3;          // min prior occurrences in window before multi-hit penalty applies
+    float repeat_base = 2.0f;      // exponential base per extra occurrence above repeat_count
     std::vector<int> breaker_ids;  // single-token sequence breakers (first token of each breaker)
     std::vector<int> history;      // history tokens BEFORE `first`
 };
@@ -33,7 +36,8 @@ struct SpecSamplingParams {
 inline void compute_dry_penalties(const int* hist, size_t n,
                                   float multiplier, float base, int allowed_length, int penalty_last_n,
                                   const std::vector<int>& breaker_ids,
-                                  std::vector<std::pair<int, float>>& out) {
+                                  std::vector<std::pair<int, float>>& out,
+                                  int repeat_length = 0, int repeat_count = 0, float repeat_base = 2.0f) {
     out.clear();
     if (multiplier <= 0.0f || base < 1.0f || n < 2 || penalty_last_n == 0) return;
     const size_t win = penalty_last_n < 0 ? n : std::min<size_t>(n, (size_t)penalty_last_n);
@@ -47,7 +51,12 @@ inline void compute_dry_penalties(const int* hist, size_t n,
     for (size_t i = n - 1; i-- > beg;) {
         if (is_br(hist[i])) { start = i + 1; break; }
     }
-    std::unordered_map<int, int> best;
+    const bool use_repeat = repeat_length > 0 && repeat_count > 0 && repeat_base >= 1.0f;
+    struct Hit {
+        int max_len = -1;
+        int rep_hits = 0;
+    };
+    std::unordered_map<int, Hit> hits;
     constexpr int kMax = 64;
     for (size_t i = beg + 1; i < n; ++i) {
         int len = 0;
@@ -55,15 +64,85 @@ inline void compute_dry_penalties(const int* hist, size_t n,
                hist[i - 1 - len] == hist[n - 1 - len] && i - 1 - len >= beg) {
             ++len;
         }
-        if (len >= allowed_length && !is_br(hist[i])) {
-            int& b = best[hist[i]];
-            b = std::max(b, len);
+        if (is_br(hist[i])) continue;
+        const bool match_exact = len >= allowed_length;
+        const bool match_rep = use_repeat && len >= repeat_length;
+        if (match_exact || match_rep) {
+            Hit& h = hits[hist[i]];
+            if (match_exact && len > h.max_len) h.max_len = len;
+            if (match_rep) ++h.rep_hits;
         }
     }
-    out.reserve(best.size());
-    for (const auto& [tok, len] : best) {
-        out.emplace_back(tok, -multiplier * std::pow(base, (float)(len - allowed_length)));
+    out.reserve(hits.size());
+    for (const auto& [tok, h] : hits) {
+        float pen = 0.0f;
+        if (h.max_len >= allowed_length) {
+            pen -= multiplier * std::pow(base, (float)(h.max_len - allowed_length));
+        }
+        if (use_repeat && h.rep_hits >= repeat_count) {
+            const int exp = std::min(h.rep_hits - repeat_count, 16);
+            pen -= multiplier * std::pow(repeat_base, (float)exp);
+        }
+        if (pen < 0.0f) {
+            out.emplace_back(tok, std::max(pen, -1000.0f));
+        }
     }
+}
+
+struct LoopGuardResult {
+    bool triggered = false;
+    float unique_ratio = 1.0f;
+    int max_repeats = 0;
+};
+
+// Sliding 4-gram loop detector for thinking blocks: detects low diversity or repeated 4-gram anchors.
+inline LoopGuardResult detect_reasoning_loop(const int* tokens, size_t n,
+                                             int window, float max_unique_ratio, int max_repeats) {
+    LoopGuardResult res;
+    if (window < 8 || n < (size_t)window || (max_unique_ratio <= 0.0f && max_repeats <= 0)) return res;
+    const int* w = tokens + (n - (size_t)window);
+    const size_t n4 = (size_t)(window - 3);
+    std::vector<uint64_t> hashes;
+    std::vector<uint64_t> nontrivial;
+    hashes.reserve(n4);
+    nontrivial.reserve(n4);
+    auto mix64 = [](uint64_t x) -> uint64_t {
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ull;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebull;
+        return x ^ (x >> 31);
+    };
+    for (size_t i = 0; i < n4; ++i) {
+        const int a = w[i], b = w[i + 1], c = w[i + 2], d = w[i + 3];
+        uint64_t h = 0x9e3779b97f4a7c15ull;
+        h = mix64(h ^ (uint64_t)(uint32_t)a);
+        h = mix64(h ^ (uint64_t)(uint32_t)b);
+        h = mix64(h ^ (uint64_t)(uint32_t)c);
+        h = mix64(h ^ (uint64_t)(uint32_t)d);
+        hashes.push_back(h);
+        if (!(a == b && b == c && c == d)) nontrivial.push_back(h);
+    }
+    std::sort(hashes.begin(), hashes.end());
+    size_t uniq = 1;
+    for (size_t i = 1; i < hashes.size(); ++i) {
+        if (hashes[i] != hashes[i - 1]) ++uniq;
+    }
+    res.unique_ratio = (float)uniq / (float)n4;
+
+    if (!nontrivial.empty()) {
+        std::sort(nontrivial.begin(), nontrivial.end());
+        int run = 1;
+        res.max_repeats = 1;
+        for (size_t i = 1; i < nontrivial.size(); ++i) {
+            if (nontrivial[i] == nontrivial[i - 1]) {
+                if (++run > res.max_repeats) res.max_repeats = run;
+            } else {
+                run = 1;
+            }
+        }
+    }
+    res.triggered = (max_unique_ratio > 0.0f && res.unique_ratio < max_unique_ratio) ||
+                    (max_repeats > 0 && res.max_repeats >= max_repeats);
+    return res;
 }
 
 struct TokenConstraint {
