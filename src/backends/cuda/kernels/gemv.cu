@@ -198,7 +198,12 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_single_kernel(
     const size_t row_off = size_t(exp) * W.N;
     constexpr int GS = 1 + (MODE & 1);
     W.q += row_off * (W.K >> 5) * BITS;
-    W.sm += row_off * (W.K >> (5 + GS));
+    if constexpr ((MODE & 2) == 0) {
+        W.sm += row_off * (W.K >> (5 + GS));
+    } else {
+        W.sm8 += row_off * (W.K >> (5 + GS));
+        W.rs += row_off;
+    }
     const float* xt = (use_t1 ? x1 : x0) + size_t(t) * x_stride_t;
     const float* st = (use_t1 ? sum1 : sum0) + size_t(t) * sum_stride_t;
     float* yt = (use_t1 ? y1 : y0) + size_t(t) * W.N;
@@ -226,7 +231,12 @@ __global__ void __launch_bounds__(32) gemv_q_moe_single_k512_kernel(
     constexpr int C = 16;
     constexpr int G = C >> GS;
     W_base.q += row_off * C * BITS;
-    W_base.sm += row_off * G;
+    if constexpr ((MODE & 2) == 0) {
+        W_base.sm += row_off * G;
+    } else {
+        W_base.sm8 += row_off * G;
+        W_base.rs += row_off;
+    }
     const float* xt = (use_t1 ? x1 : x0) + size_t(t) * x_stride_t;
     const float* st = (use_t1 ? sum1 : sum0) + size_t(t) * sum_stride_t;
     float* yt = (use_t1 ? y1 : y0) + size_t(t) * W_base.N;
@@ -248,6 +258,7 @@ __global__ void __launch_bounds__(32) gemv_q_moe_single_k512_kernel(
     for (int r = 0; r < R; ++r) {
         const int row = row0 + r;
         if (row < W_base.N) {
+            const float rsc = row_rsc<MODE>(W_base, row);
             uint32_t w[BITS];
             const uint32_t* wp = W_base.q + (size_t(row) * C + sl) * BITS;
 #pragma unroll
@@ -257,7 +268,7 @@ __global__ void __launch_bounds__(32) gemv_q_moe_single_k512_kernel(
             for (int i = 0; i < 32; ++i) {
                 d = fmaf(u2f(qval<BITS>(w, i)), xv[i], d);
             }
-            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, 0.f);
+            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, rsc);
             acc[r] = fmaf(sm.x, d, sm.y * xs);
         }
     }
@@ -407,7 +418,12 @@ __global__ void __launch_bounds__(32) gemv_q_moe_pair_k512_kernel(
     constexpr int C = 16;
     constexpr int G = C >> GS;
     W_base.q += row_off * C * BITS;
-    W_base.sm += row_off * G;
+    if constexpr ((MODE & 2) == 0) {
+        W_base.sm += row_off * G;
+    } else {
+        W_base.sm8 += row_off * G;
+        W_base.rs += row_off;
+    }
 
     const float* x0_t = x0 + size_t(t) * x_stride_t;
     const float* s0_t = sum0 + size_t(t) * sum_stride_t;
@@ -434,6 +450,7 @@ __global__ void __launch_bounds__(32) gemv_q_moe_pair_k512_kernel(
     for (int r = 0; r < R; ++r) {
         const int row = row0 + r;
         if (row < W_base.N) {
+            const float rsc = row_rsc<MODE>(W_base, row);
             uint32_t w[BITS];
             const uint32_t* wp = W_base.q + (size_t(row) * C + sl) * BITS;
 #pragma unroll
@@ -445,7 +462,7 @@ __global__ void __launch_bounds__(32) gemv_q_moe_pair_k512_kernel(
                 d0 = fmaf(quant, xv0[i], d0);
                 d1 = fmaf(quant, xv1[i], d1);
             }
-            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, 0.f);
+            const float2 sm = load_sm_t<MODE>(W_base, row, G, sl >> GS, rsc);
             acc0[r] = fmaf(sm.x, d0, fmaf(sm.y, xs0, 0.f));
             acc1[r] = fmaf(sm.x, d1, fmaf(sm.y, xs1, 0.f));
         }
@@ -481,7 +498,12 @@ __global__ void __launch_bounds__(WARPS * 32) gemv_q_moe_pair_kernel(
     const size_t row_off = size_t(exp) * W.N;
     constexpr int GS = 1 + (MODE & 1);
     W.q += row_off * (W.K >> 5) * BITS;
-    W.sm += row_off * (W.K >> (5 + GS));
+    if constexpr ((MODE & 2) == 0) {
+        W.sm += row_off * (W.K >> (5 + GS));
+    } else {
+        W.sm8 += row_off * (W.K >> (5 + GS));
+        W.rs += row_off;
+    }
     const float* x0_t = x0 + size_t(t) * x_stride_t;
     const float* s0_t = sum0 + size_t(t) * sum_stride_t;
     float* y0_t = y0 + size_t(t) * W.N;
@@ -564,7 +586,7 @@ static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, 
         gemv_q_kernel<BITS, 1, 8, MODE, 2><<<w.N, 8 * 32, 0, s>>>(w, x0, sum0, y0, nullptr, x1, sum1, y1);
         return;
     }
-    if (w.K == 64 && MODE == 0) {
+    if (w.K == 64 && (MODE & 1) == 0) {
         gemv_q_pair_smallk_kernel<BITS, MODE, 2><<<(w.N + 63) / 64, 128, 0, s>>>(w, x0, sum0, y0, x1, sum1, y1);
         return;
     }
@@ -594,18 +616,18 @@ static void launch_pair_mode(const QMat& w, const float* x0, const float* sum0, 
 template <int BITS>
 static void launch_pair_bits(const QMat& w, const float* x0, const float* sum0, float* y0,
                              const float* x1, const float* sum1, float* y1, GemvCfg cfg, cudaStream_t s) {
-    if (qmode(w) == 0) {
-        launch_pair_mode<BITS, 0>(w, x0, sum0, y0, x1, sum1, y1, cfg, s);
-    } else {
-        launch_pair_mode<BITS, 1>(w, x0, sum0, y0, x1, sum1, y1, cfg, s);
+    switch (qmode(w)) {
+        case 0: launch_pair_mode<BITS, 0>(w, x0, sum0, y0, x1, sum1, y1, cfg, s); break;
+        case 1: launch_pair_mode<BITS, 1>(w, x0, sum0, y0, x1, sum1, y1, cfg, s); break;
+        case 2: launch_pair_mode<BITS, 2>(w, x0, sum0, y0, x1, sum1, y1, cfg, s); break;
+        default: launch_pair_mode<BITS, 3>(w, x0, sum0, y0, x1, sum1, y1, cfg, s); break;
     }
 }
 
 void gemv_q_pair(const QMat& w, const float* x0, const float* sum0, float* y0,
                  const float* x1, const float* sum1, float* y1, cudaStream_t stream) {
     const auto cfg = gemv_default_cfg(w);
-    if (((cfg.rows == 4 && cfg.warps == 4) || (cfg.rows == 1 && cfg.warps == 8)) &&
-        (qmode(w) == 0 || qmode(w) == 1)) {
+    if ((cfg.rows == 4 && cfg.warps == 4) || (cfg.rows == 1 && cfg.warps == 8)) {
         switch (w.bits) {
             case 2: launch_pair_bits<2>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
             case 3: launch_pair_bits<3>(w, x0, sum0, y0, x1, sum1, y1, cfg, stream); return;
@@ -645,10 +667,11 @@ static void launch_pair_dual_bits(const QMat& w0, const QMat& w1,
                                   const float* x0, const float* sum0, float* y0_a, float* y0_b,
                                   const float* x1, const float* sum1, float* y1_a, float* y1_b,
                                   cudaStream_t s) {
-    if (qmode(w0) == 0) {
-        launch_pair_dual_mode<BITS, 0>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s);
-    } else {
-        launch_pair_dual_mode<BITS, 1>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s);
+    switch (qmode(w0)) {
+        case 0: launch_pair_dual_mode<BITS, 0>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s); break;
+        case 1: launch_pair_dual_mode<BITS, 1>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s); break;
+        case 2: launch_pair_dual_mode<BITS, 2>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s); break;
+        default: launch_pair_dual_mode<BITS, 3>(w0, w1, x0, sum0, y0_a, y0_b, x1, sum1, y1_a, y1_b, s); break;
     }
 }
 
@@ -657,7 +680,7 @@ void gemv_q_pair_dual(const QMat& w0, const QMat& w1,
                       const float* x1, const float* sum1, float* y1_a, float* y1_b,
                       cudaStream_t stream) {
     const auto cfg0 = gemv_default_cfg(w0), cfg1 = gemv_default_cfg(w1);
-    if (w0.bits == w1.bits && qmode(w0) == qmode(w1) && (qmode(w0) == 0 || qmode(w0) == 1) &&
+    if (w0.bits == w1.bits && qmode(w0) == qmode(w1) &&
         cfg0.rows == 4 && cfg0.warps == 4 && cfg1.rows == 4 && cfg1.warps == 4 &&
         w0.K == w1.K && w0.K > 512) {
         switch (w0.bits) {
@@ -706,10 +729,11 @@ static void launch_moe_single_bits(const QMat& W_base, const int* task_indices, 
                                    const float* x0, const float* sum0, float* y0,
                                    const float* x1, const float* sum1, float* y1,
                                    int x_stride_t, int sum_stride_t, cudaStream_t s) {
-    if (qmode(W_base) == 0) {
-        launch_moe_single_mode<BITS, 0>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
-    } else {
-        launch_moe_single_mode<BITS, 1>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+    switch (qmode(W_base)) {
+        case 0: launch_moe_single_mode<BITS, 0>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        case 1: launch_moe_single_mode<BITS, 1>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        case 2: launch_moe_single_mode<BITS, 2>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        default: launch_moe_single_mode<BITS, 3>(W_base, task_indices, task_exp, task_mode, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
     }
 }
 
@@ -760,10 +784,11 @@ static void launch_moe_pair_bits(const QMat& W_base, const int* task_indices, co
                                  const float* x0, const float* sum0, float* y0,
                                  const float* x1, const float* sum1, float* y1,
                                  int x_stride_t, int sum_stride_t, cudaStream_t s) {
-    if (qmode(W_base) == 0) {
-        launch_moe_pair_mode<BITS, 0>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
-    } else {
-        launch_moe_pair_mode<BITS, 1>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s);
+    switch (qmode(W_base)) {
+        case 0: launch_moe_pair_mode<BITS, 0>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        case 1: launch_moe_pair_mode<BITS, 1>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        case 2: launch_moe_pair_mode<BITS, 2>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
+        default: launch_moe_pair_mode<BITS, 3>(W_base, task_indices, task_exp, max_tasks, x0, sum0, y0, x1, sum1, y1, x_stride_t, sum_stride_t, s); break;
     }
 }
 

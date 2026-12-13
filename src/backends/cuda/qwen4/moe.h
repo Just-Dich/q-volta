@@ -16,9 +16,11 @@ struct Qwen4MoeWeights {
     QMat shared_down_proj;
     // Optional pinned host pointers for offloaded stacked expert weights (null when resident in VRAM).
     const uint32_t* host_gate_up_q = nullptr;
-    const __half2* host_gate_up_sm = nullptr;
+    const void* host_gate_up_sm = nullptr;
+    const __half* host_gate_up_rs = nullptr;
     const uint32_t* host_down_q = nullptr;
-    const __half2* host_down_sm = nullptr;
+    const void* host_down_sm = nullptr;
+    const __half* host_down_rs = nullptr;
 };
 
 struct Qwen4MoeDma {
@@ -26,13 +28,17 @@ struct Qwen4MoeDma {
     cudaEvent_t copy_done[2] = {nullptr, nullptr};
     cudaEvent_t compute_done[2] = {nullptr, nullptr};
     uint32_t* gate_up_q[2] = {nullptr, nullptr};
-    __half2* gate_up_sm[2] = {nullptr, nullptr};
+    void* gate_up_sm[2] = {nullptr, nullptr};
+    __half* gate_up_rs[2] = {nullptr, nullptr};
     uint32_t* down_q[2] = {nullptr, nullptr};
-    __half2* down_sm[2] = {nullptr, nullptr};
+    void* down_sm[2] = {nullptr, nullptr};
+    __half* down_rs[2] = {nullptr, nullptr};
     size_t gate_up_q_bytes = 0;
     size_t gate_up_sm_bytes = 0;
+    size_t gate_up_rs_bytes = 0;
     size_t down_q_bytes = 0;
     size_t down_sm_bytes = 0;
+    size_t down_rs_bytes = 0;
 };
 
 struct Qwen4MoeGpuRoute {

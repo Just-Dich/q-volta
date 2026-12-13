@@ -25,7 +25,7 @@ def read_vector(open_shard, weights, name):
     return values.tolist()
 
 
-def convert(checkpoint, output, bits, device, chunk_rows, open_shard=None, source=None, read_int64=None):
+def convert(checkpoint, output, bits, device, chunk_rows, open_shard=None, source=None, read_int64=None, group=qv.GROUP):
     if open_shard is None:
         open_shard = lambda name: open_local_shard(checkpoint, name)
     config = json.loads((checkpoint / "config.json").read_text())["text_config"]
@@ -48,7 +48,7 @@ def convert(checkpoint, output, bits, device, chunk_rows, open_shard=None, sourc
     width = config["ple_embed_dim"] // head_count
     if len(multipliers) != config["ngram_size"] or len(sizes) != head_count or len(offsets) != head_count:
         raise ValueError("n-gram metadata does not match the Qwen4 config")
-    if width * head_count != config["ple_embed_dim"] or width % qv.GROUP:
+    if width * head_count != config["ple_embed_dim"] or width % group:
         raise ValueError("n-gram row width is incompatible with Q-Volta quantization")
 
     used_rows = 0
@@ -79,10 +79,10 @@ def convert(checkpoint, output, bits, device, chunk_rows, open_shard=None, sourc
                 for start in range(0, count, chunk_rows):
                     end = min(start + chunk_rows, count)
                     matrix = tensor[start:end].to(device=device, dtype=torch.float32)
-                    codes, scale, minimum = qv.quantize_rtn(matrix, bits)
+                    codes, scale, minimum = qv.quantize_rtn(matrix, bits, group=group)
                     metadata = torch.stack((scale, minimum), dim=-1)
                     writer.add_quant(
-                        f"ngram.{len(row_starts)}", qv.pack(codes, bits), metadata, bits, matrix.shape,
+                        f"ngram.{len(row_starts)}", qv.pack(codes, bits), metadata, bits, matrix.shape, group=group,
                     )
                     row_starts.append(total_rows + start)
                 total_rows += count
@@ -131,6 +131,7 @@ def main():
     parser.add_argument("--stage-dir", type=Path, help="reuse a dedicated Hub download staging directory")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--bits", type=int, choices=sorted(qv.PLANES), default=4)
+    parser.add_argument("--group", type=int, choices=(64, 128), default=qv.GROUP)
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--chunk-rows", type=int, default=32768)
     args = parser.parse_args()
@@ -144,6 +145,8 @@ def main():
                 "repo": args.repo, "revision": args.revision,
                 "bits": args.bits, "chunk_rows": args.chunk_rows,
             }
+            if args.group != qv.GROUP:
+                identity["group"] = args.group
             if full_revision and args.out.is_file():
                 index, data_offset, _ = qv_blobs.read_header(args.out)
                 config = index["config"]
@@ -157,9 +160,9 @@ def main():
                     return
             with stage_checkpoint(args.out, args.repo, args.revision, args.stage_dir) as (checkpoint, hub):
                 identity["revision"] = hub.revision
-                convert(checkpoint, args.out, args.bits, args.device, args.chunk_rows, hub.open_shard, identity, hub.read_int64)
+                convert(checkpoint, args.out, args.bits, args.device, args.chunk_rows, hub.open_shard, identity, hub.read_int64, group=args.group)
     else:
-        convert(args.checkpoint, args.out, args.bits, args.device, args.chunk_rows)
+        convert(args.checkpoint, args.out, args.bits, args.device, args.chunk_rows, group=args.group)
 
 
 if __name__ == "__main__":

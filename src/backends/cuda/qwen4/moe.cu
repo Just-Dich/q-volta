@@ -153,19 +153,25 @@ QMat expert_at(QMat first, int index) {
 
 bool expert_uses_dma(const Qwen4MoeWeights& w, const Qwen4MoeDma* dma) {
     return dma != nullptr && dma->copy_stream != nullptr &&
-           !w.expert_gate_up.sm8 && !w.expert_down.sm8 &&
-           (w.host_gate_up_q || w.host_gate_up_sm || w.host_down_q || w.host_down_sm);
+           (w.host_gate_up_q || w.host_gate_up_sm || w.host_gate_up_rs ||
+            w.host_down_q || w.host_down_sm || w.host_down_rs);
 }
 
 void validate_dma_capacity(const Qwen4MoeWeights& w, const Qwen4MoeDma& d) {
     const size_t gu_q_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits * sizeof(uint32_t);
-    const size_t gu_sm_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * sizeof(__half2);
+    const size_t gu_sm_elem = w.expert_gate_up.sm8 ? sizeof(uint16_t) : sizeof(__half2);
+    const size_t gu_sm_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) * gu_sm_elem;
+    const size_t gu_rs_bytes = size_t(w.expert_gate_up.N) * sizeof(__half);
     const size_t dn_q_bytes = size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits * sizeof(uint32_t);
-    const size_t dn_sm_bytes = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * sizeof(__half2);
+    const size_t dn_sm_elem = w.expert_down.sm8 ? sizeof(uint16_t) : sizeof(__half2);
+    const size_t dn_sm_bytes = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) * dn_sm_elem;
+    const size_t dn_rs_bytes = size_t(w.expert_down.N) * sizeof(__half);
     if ((w.host_gate_up_q && (gu_q_bytes > d.gate_up_q_bytes || !d.gate_up_q[0] || !d.gate_up_q[1])) ||
         (w.host_gate_up_sm && (gu_sm_bytes > d.gate_up_sm_bytes || !d.gate_up_sm[0] || !d.gate_up_sm[1])) ||
+        (w.host_gate_up_rs && (gu_rs_bytes > d.gate_up_rs_bytes || !d.gate_up_rs[0] || !d.gate_up_rs[1])) ||
         (w.host_down_q && (dn_q_bytes > d.down_q_bytes || !d.down_q[0] || !d.down_q[1])) ||
-        (w.host_down_sm && (dn_sm_bytes > d.down_sm_bytes || !d.down_sm[0] || !d.down_sm[1]))) {
+        (w.host_down_sm && (dn_sm_bytes > d.down_sm_bytes || !d.down_sm[0] || !d.down_sm[1])) ||
+        (w.host_down_rs && (dn_rs_bytes > d.down_rs_bytes || !d.down_rs[0] || !d.down_rs[1]))) {
         throw std::runtime_error("Qwen4 MoE DMA staging capacity is insufficient");
     }
 }
@@ -175,32 +181,51 @@ void stage_expert_async(const Qwen4MoeWeights& w, const Qwen4MoeDma& d, int expe
         QV_CUDA_CHECK(cudaStreamWaitEvent(d.copy_stream, d.compute_done[slot], 0));
     }
     const size_t gu_q_elems = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K / 32) * w.expert_gate_up.bits;
-    const size_t gu_sm_elems = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift);
+    const size_t gu_sm_bytes = size_t(w.expert_gate_up.N) * (w.expert_gate_up.K >> w.expert_gate_up.gshift) *
+                               (w.expert_gate_up.sm8 ? sizeof(uint16_t) : sizeof(__half2));
+    const size_t gu_rs_elems = size_t(w.expert_gate_up.N);
     const size_t dn_q_elems = size_t(w.expert_down.N) * (w.expert_down.K / 32) * w.expert_down.bits;
-    const size_t dn_sm_elems = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift);
+    const size_t dn_sm_bytes = size_t(w.expert_down.N) * (w.expert_down.K >> w.expert_down.gshift) *
+                               (w.expert_down.sm8 ? sizeof(uint16_t) : sizeof(__half2));
+    const size_t dn_rs_elems = size_t(w.expert_down.N);
     if (w.host_gate_up_q) {
         QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_q[slot], w.host_gate_up_q + size_t(expert) * gu_q_elems,
                                       gu_q_elems * sizeof(uint32_t), cudaMemcpyHostToDevice, d.copy_stream));
     }
     if (w.host_gate_up_sm) {
-        QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_sm[slot], w.host_gate_up_sm + size_t(expert) * gu_sm_elems,
-                                      gu_sm_elems * sizeof(__half2), cudaMemcpyHostToDevice, d.copy_stream));
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_sm[slot],
+                                      reinterpret_cast<const uint8_t*>(w.host_gate_up_sm) + size_t(expert) * gu_sm_bytes,
+                                      gu_sm_bytes, cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    if (w.host_gate_up_rs) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.gate_up_rs[slot], w.host_gate_up_rs + size_t(expert) * gu_rs_elems,
+                                      gu_rs_elems * sizeof(__half), cudaMemcpyHostToDevice, d.copy_stream));
     }
     if (w.host_down_q) {
         QV_CUDA_CHECK(cudaMemcpyAsync(d.down_q[slot], w.host_down_q + size_t(expert) * dn_q_elems,
                                       dn_q_elems * sizeof(uint32_t), cudaMemcpyHostToDevice, d.copy_stream));
     }
     if (w.host_down_sm) {
-        QV_CUDA_CHECK(cudaMemcpyAsync(d.down_sm[slot], w.host_down_sm + size_t(expert) * dn_sm_elems,
-                                      dn_sm_elems * sizeof(__half2), cudaMemcpyHostToDevice, d.copy_stream));
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.down_sm[slot],
+                                      reinterpret_cast<const uint8_t*>(w.host_down_sm) + size_t(expert) * dn_sm_bytes,
+                                      dn_sm_bytes, cudaMemcpyHostToDevice, d.copy_stream));
+    }
+    if (w.host_down_rs) {
+        QV_CUDA_CHECK(cudaMemcpyAsync(d.down_rs[slot], w.host_down_rs + size_t(expert) * dn_rs_elems,
+                                      dn_rs_elems * sizeof(__half), cudaMemcpyHostToDevice, d.copy_stream));
     }
     QV_CUDA_CHECK(cudaEventRecord(d.copy_done[slot], d.copy_stream));
 }
 
-QMat staged_mat(QMat base, int expert, bool use_q_buf, uint32_t* q_buf, bool use_sm_buf, __half2* sm_buf) {
+QMat staged_mat(QMat base, int expert, bool use_q_buf, uint32_t* q_buf,
+                bool use_sm_buf, void* sm_buf, bool use_rs_buf, __half* rs_buf) {
     QMat m = expert_at(base, expert);
     if (use_q_buf) m.q = q_buf;
-    if (use_sm_buf) m.sm = sm_buf;
+    if (use_sm_buf) {
+        if (m.sm8) m.sm8 = reinterpret_cast<const uint16_t*>(sm_buf);
+        else m.sm = reinterpret_cast<const __half2*>(sm_buf);
+    }
+    if (use_rs_buf && m.rs) m.rs = rs_buf;
     return m;
 }
 
@@ -211,7 +236,6 @@ bool can_use_gpu_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
     const auto* g = tmp.gpu;
     const int inter = w.expert_down.K;
     if (experts <= 0 || experts > 512 || topk <= 0 || topk > 32 || (inter & 31) != 0) return false;
-    if (w.expert_gate_up.sm8 || w.expert_down.sm8) return false;
     if ((w.expert_gate_up.gshift != 6 && w.expert_gate_up.gshift != 7) ||
         (w.expert_down.gshift != 6 && w.expert_down.gshift != 7)) return false;
     if (g->max_tasks < (is_pair ? 2 * topk : topk)) return false;
@@ -631,10 +655,12 @@ void qwen4_moe(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
             QV_CUDA_CHECK(cudaStreamWaitEvent(stream, dma.copy_done[slot], 0));
             const QMat gate_up = staged_mat(w.expert_gate_up, routes[idx].expert,
                                             w.host_gate_up_q != nullptr, dma.gate_up_q[slot],
-                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot]);
+                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot],
+                                            w.host_gate_up_rs != nullptr, dma.gate_up_rs[slot]);
             const QMat down = staged_mat(w.expert_down, routes[idx].expert,
                                          w.host_down_q != nullptr, dma.down_q[slot],
-                                         w.host_down_sm != nullptr, dma.down_sm[slot]);
+                                         w.host_down_sm != nullptr, dma.down_sm[slot],
+                                         w.host_down_rs != nullptr, dma.down_rs[slot]);
             run_expert(gate_up, down, routes[idx].weight);
             QV_CUDA_CHECK(cudaEventRecord(dma.compute_done[slot], stream));
             slot_used[slot] = true;
@@ -802,10 +828,12 @@ void qwen4_moe_pair(const Qwen4MoeWeights& w, const Qwen4MoeScratch& tmp,
             QV_CUDA_CHECK(cudaStreamWaitEvent(stream, dma.copy_done[slot], 0));
             const QMat gate_up = staged_mat(w.expert_gate_up, tasks[idx].expert,
                                             w.host_gate_up_q != nullptr, dma.gate_up_q[slot],
-                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot]);
+                                            w.host_gate_up_sm != nullptr, dma.gate_up_sm[slot],
+                                            w.host_gate_up_rs != nullptr, dma.gate_up_rs[slot]);
             const QMat down = staged_mat(w.expert_down, tasks[idx].expert,
                                          w.host_down_q != nullptr, dma.down_q[slot],
-                                         w.host_down_sm != nullptr, dma.down_sm[slot]);
+                                         w.host_down_sm != nullptr, dma.down_sm[slot],
+                                         w.host_down_rs != nullptr, dma.down_rs[slot]);
             run_task(tasks[idx], gate_up, down);
             QV_CUDA_CHECK(cudaEventRecord(dma.compute_done[slot], stream));
             slot_used[slot] = true;
