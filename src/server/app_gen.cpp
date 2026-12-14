@@ -698,8 +698,11 @@ Task App::parse_task(const Value& body, Kind kind) {
                     ci.enable_thinking = false;
                     ci.reasoning_effort.clear();
                     if (inkling) kwargs.set("reasoning_effort", "none");
+                    else if (kwargs.find("reasoning_effort")) kwargs.set("reasoning_effort", Value());
+                } else if (!e.empty()) {
+                    ci.reasoning_effort = e;
+                    if (kwargs.find("reasoning_effort")) kwargs.set("reasoning_effort", e);
                 }
-                else if (!e.empty()) ci.reasoning_effort = e == "high" ? "xhigh" : e == "minimal" ? "low" : e;
             }
         }
         const auto tool_cycle = has_tools && tool_choice == "auto" && inkling
